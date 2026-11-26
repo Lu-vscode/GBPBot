@@ -1,21 +1,24 @@
 """道具「二阶堂希罗」（编号 659）：金色传说、Buff型。
 
-使用后把本群此刻的决斗分数与全部成员的库存记入持续 3 天的“死亡回溯”
-状态；使用“/item.659.die”让本群的决斗分数与库存回到记录的那一刻，并
-失去该状态。
+使用后把本群此刻的决斗分数与品质低于金色传说的道具记入持续 3 天的
+“死亡回溯”状态；使用“/item.659.die”让它们回到记录的那一刻，并失去
+该状态。
 
 快照规则：
 
 - 决斗分数只记录非零的成员：0 分与没有分数记录在分数服务中等价，恢复
   时快照中没有的成员按 0 分处理；
-- 库存按使用后的现状整群记录，因此不包含本次被消耗的这一件 659，使用
-  者手上其余的副本照常记录；
+- 道具只记录品质低于金色传说的已注册编号：金色传说道具与未注册编号
+  不参与回溯，保持回溯时的当前库存；
+- 库存按使用后的现状记录，因此不包含本次被消耗的这一件 659，使用者
+  手上其余的副本照常记录；
 - 状态到期后静默消失，不改变决斗分数与库存。
 
 快照保存在状态的附加数据（ItemState.data）中：
 
 - scores：[[QQ 号, 昵称, 分数], ...]，只含快照时的非零分数成员；
-- items：{QQ 号字符串: {道具编号: 数量}}，本群全部成员在快照时的库存。
+- items：{QQ 号字符串: {道具编号: 数量}}，只含快照时品质低于
+  金色传说的道具。
 """
 
 from typing import Any
@@ -34,6 +37,7 @@ from src.plugins.item.core import (
     Quality,
     add_state,
     add_user_scores,
+    get_item,
     get_rank_entries,
     get_state,
     group_lock,
@@ -107,15 +111,70 @@ def _encode_items(inventory: dict[int, dict[str, int]]) -> dict[str, dict[str, i
     return {str(user_id): dict(items) for user_id, items in inventory.items() if items}
 
 
+def _is_replayable(item_id: str) -> bool:
+    """判断库存编号是否属于回溯范围（已注册且品质低于金色传说）。
+
+    未注册的编号无法判断品质，不参与回溯（保持回溯时的当前库存）。
+    """
+    definition = get_item(item_id)
+    return definition is not None and definition.quality < Quality.GOLD
+
+
+def _filter_snapshot(
+    inventory: dict[int, dict[str, int]],
+) -> dict[int, dict[str, int]]:
+    """从整群库存中筛出回溯范围内的条目（品质低于金色传说的道具）。"""
+    snapshot: _ItemSnapshot = {}
+    for user_id, items in inventory.items():
+        kept = {
+            item_id: count
+            for item_id, count in items.items()
+            if _is_replayable(item_id)
+        }
+        if kept:
+            snapshot[user_id] = kept
+    return snapshot
+
+
+def _merge_inventory(
+    current: dict[int, dict[str, int]], snapshot: dict[int, dict[str, int]]
+) -> dict[int, dict[str, int]]:
+    """把当前库存与快照合并：回溯范围内的道具取快照值，其余保留当前值。
+
+    快照之后新增的范围内道具因快照中没有记录而被移除（数量归零）；金色
+    传说与未注册编号不属于回溯范围，保持当前库存。
+    """
+    merged: dict[int, dict[str, int]] = {}
+    for user_id in current.keys() | snapshot.keys():
+        items = {
+            item_id: count
+            for item_id, count in current.get(user_id, {}).items()
+            if not _is_replayable(item_id)
+        }
+        items.update(snapshot.get(user_id, {}))
+        if items:
+            merged[user_id] = items
+    return merged
+
+
 def _count_item_differences(
     current: dict[int, dict[str, int]], snapshot: dict[int, dict[str, int]]
 ) -> int:
-    """返回两份库存之间的差异件数（各成员各道具数量之差的绝对值之和）。"""
+    """返回回溯范围内的道具差异件数（各成员各道具数量之差的绝对值之和）。
+
+    只比较品质低于金色传说的已注册编号：金色传说道具与未注册编号
+    不参与回溯。
+    """
     difference = 0
     for user_id in current.keys() | snapshot.keys():
         current_items = current.get(user_id, {})
         snapshot_items = snapshot.get(user_id, {})
-        for item_id in current_items.keys() | snapshot_items.keys():
+        item_ids = {
+            item_id
+            for item_id in current_items.keys() | snapshot_items.keys()
+            if _is_replayable(item_id)
+        }
+        for item_id in item_ids:
             difference += abs(
                 snapshot_items.get(item_id, 0) - current_items.get(item_id, 0)
             )
@@ -130,9 +189,9 @@ async def _check(context: ItemUseContext) -> str | None:
 
 
 async def _handle_use(context: ItemUseContext) -> None:
-    """使用效果：记录本群此刻的决斗分数与库存，并登记持续 3 天的状态。"""
+    """使用效果：记录本群此刻的决斗分数与回溯范围内的道具并登记状态。"""
     scores = await get_rank_entries(context.group_id)
-    inventory = await snapshot_group_inventory(context.group_id)
+    inventory = _filter_snapshot(await snapshot_group_inventory(context.group_id))
     await add_state(
         context.group_id,
         context.user_id,
@@ -152,9 +211,9 @@ async def _handle_use(context: ItemUseContext) -> None:
     await context.send(
         f"{context.user_name} 使用了 {context.item.label}。\n"
         f"囚徒编号659的魔法开始刻录：本群 {len(scores)} 名决斗者的分数、"
-        f"{item_total} 件道具被记了下来。\n"
+        f"{item_total} 件品质低于金色传说的道具被记了下来。\n"
         f"“{_STATE_LABEL}”状态持续3天：\n"
-        f"使用“/item.{_ITEM_ID}.die”让本群的决斗分数与道具回到这一刻，"
+        f"使用“/item.{_ITEM_ID}.die”让本群的决斗分数与这些道具回到这一刻，"
         f"并失去“{_STATE_LABEL}”状态。"
     )
 
@@ -188,7 +247,7 @@ def _backtrack_text(name: str, changed_members: int, changed_items: int) -> str:
     lines = [f"{name} 发动了“{_STATE_LABEL}”。"]
     if changed_members or changed_items:
         lines.append(
-            "本群的决斗分数与道具回到了被记住的那一刻："
+            "本群的决斗分数与品质低于金色传说的道具回到了被记住的那一刻："
             f"{changed_members} 名成员的决斗分数被改写，"
             f"{changed_items} 件道具被复原。"
         )
@@ -227,10 +286,11 @@ async def handle_item_die(bot: Bot, event: GroupMessageEvent) -> None:
                 f"失去了“{_STATE_LABEL}”状态。"
             )
         else:
-            changed_items = _count_item_differences(
-                await snapshot_group_inventory(event.group_id), items
+            current_items = await snapshot_group_inventory(event.group_id)
+            changed_items = _count_item_differences(current_items, items)
+            await restore_group_inventory(
+                event.group_id, _merge_inventory(current_items, items)
             )
-            await restore_group_inventory(event.group_id, items)
             changed_members = await _restore_scores(event.group_id, scores)
             await remove_state(event.group_id, event.user_id, _STATE_KEY)
             text = _backtrack_text(name, changed_members, changed_items)
@@ -245,9 +305,10 @@ register_item(
         kind=ItemKind.BUFF,
         description="囚徒编号659二阶堂希罗，拥有【死亡回溯】的魔法",
         effect=(
-            "使用后记录本群的决斗分数与道具，获得持续3天的“死亡回溯”状态：\n"
-            f'使用"/item.{_ITEM_ID}.die"让本群的决斗分数与道具回到记录'
-            "的那一刻，并失去“死亡回溯”状态。"
+            "使用后记录本群的决斗分数与品质低于金色传说的道具，获得持续3天的"
+            "“死亡回溯”状态：\n"
+            f'使用"/item.{_ITEM_ID}.die"让本群的决斗分数与品质低于金色传说的'
+            "道具回到记录的那一刻，并失去“死亡回溯”状态。"
         ),
         condition="自己没有“死亡回溯”状态",
         timing="任意",

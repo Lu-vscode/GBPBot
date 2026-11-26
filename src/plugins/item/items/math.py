@@ -10,14 +10,15 @@
 非 at 消息段）。
 
 251 为灰色垃圾、耐久型：使用后发送当前时间（精确到秒、含日期），
-并引用触发指令的消息。耐久 3/3：每使用一次对已耗损副本扣 1 点耐久（归零时
-道具消失），没有耗损副本时开始耗损一件全新副本。
+并引用触发指令的消息；持有「晨昏颠倒」（722）状态时按该状态的时区显示
+时间并标注对应的 UTC 偏移。耐久 3/3：每使用一次对已耗损副本扣 1 点耐久
+（归零时道具消失），没有耗损副本时开始耗损一件全新副本。
 """
 
 import random
 import re
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 from nonebot import get_bots, logger, on_command
@@ -51,6 +52,10 @@ _STATE_KEY = "curse.250"
 # 奖品「華為手錶」的编号与总耐久：答对时按剩余回答时长决定是否发放
 _WATCH_ITEM_ID = "251"
 _WATCH_DURABILITY_TOTAL = 3
+
+# 「晨昏颠倒」（722）的状态键：持有该状态时手表显示对应时区的时间
+# （状态由道具模块 items/time_zone.py 登记）
+_TIME_ZONE_STATE_KEY = "722.time_zone"
 
 # 解题限时（分钟）与换算后的秒数：自出题时刻起共 10 分钟
 _SOLVE_MINUTES = 10
@@ -217,10 +222,42 @@ async def _handle_state_expire(context: ItemStateExpireContext) -> None:
     )
 
 
+async def _time_zone(context: ItemUseContext) -> tuple[int, str] | None:
+    """返回「晨昏颠倒」状态的时区 (分钟偏移, 显示文本)，未持有时返回 None。
+
+    状态由道具模块 items/time_zone.py 登记：道具模块之间只经 core 的状态
+    API 交互，故此处直接使用该模块约定的状态键与附加数据字段
+    （offset_minutes 为整型分钟偏移、label 为 UTC±H[:MM] 显示文本）。
+    附加数据缺失或类型异常时按未持有状态处理。
+    """
+    state = await get_state(context.group_id, context.user_id, _TIME_ZONE_STATE_KEY)
+    if state is None:
+        return None
+    offset = state.data.get("offset_minutes")
+    label = state.data.get("label")
+    if not isinstance(offset, int) or isinstance(offset, bool):
+        return None
+    if not isinstance(label, str) or not label:
+        return None
+    return offset, label
+
+
 async def _handle_watch_use(context: ItemUseContext) -> None:
-    """使用效果：发送当前时间（本地时区，含日期、精确到秒）。"""
-    now = datetime.now(UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-    await context.send(f"现在是{now}")
+    """使用效果：发送当前时间（含日期、精确到秒）。
+
+    持有「晨昏颠倒」状态时按该状态的时区换算并标注 UTC 偏移；未持有时
+    按机器人本地时区显示。
+    """
+    zone = await _time_zone(context)
+    if zone is None:
+        now = datetime.now(UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        await context.send(f"现在是{now}")
+        return
+    offset_minutes, label = zone
+    now = datetime.now(timezone(timedelta(minutes=offset_minutes))).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+    await context.send(f"现在是{now}（{label}）")
 
 
 register_item(

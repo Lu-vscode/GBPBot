@@ -23,6 +23,9 @@ LABEL = "道具库存数据"
 # 道具编号长度（三位数字字符串，如 "044"）
 _ITEM_ID_LENGTH = 3
 
+# 道具编号上限（000~999；000 是归零者等特殊道具的合法编号）
+_ITEM_ID_MAX = 10**_ITEM_ID_LENGTH - 1
+
 # 批量发放预览时最多逐行展示的成员数（其余用汇总行收尾）
 _BATCH_PREVIEW_LIMIT = 50
 
@@ -76,10 +79,10 @@ def _as_int(text: str, label: str) -> int:
 
 
 def normalize_item_id(raw: str) -> str:
-    """把道具编号规范化为三位字符串（如 "44" -> "044"）。"""
+    """把道具编号规范化为三位字符串（如 "44" -> "044"，"0" -> "000"）。"""
     text = raw.strip()
-    if not text.isdigit() or int(text) <= 0:
-        message = f"道具编号必须为正整数（如 44 或 044）：{raw!r}"
+    if not text.isdigit() or int(text) > _ITEM_ID_MAX:
+        message = f"道具编号必须是 0~{_ITEM_ID_MAX} 的数字（如 44、044、000）：{raw!r}"
         raise _pipeline.SafetyError(message)
     return f"{int(text):03d}"
 
@@ -399,7 +402,11 @@ def _add_item_args(parser: argparse.ArgumentParser, *, with_count: bool) -> None
     """为子命令添加 -g/-u/-i（及可选 -n）参数。"""
     _pipeline.add_group_user_args(parser)
     parser.add_argument(
-        "-i", "--item", required=True, metavar="编号", help='道具编号（如 44 或 "044"）'
+        "-i",
+        "--item",
+        required=True,
+        metavar="编号",
+        help="道具编号（0~999，如 44、044、000）",
     )
     if with_count:
         parser.add_argument(
@@ -438,7 +445,11 @@ def register(subparsers: Any) -> None:
         "-g", "--group", required=True, metavar="群号", help="群号"
     )
     batch_parser.add_argument(
-        "-i", "--item", required=True, metavar="编号", help='道具编号（如 44 或 "044"）'
+        "-i",
+        "--item",
+        required=True,
+        metavar="编号",
+        help="道具编号（0~999，如 44、044、000）",
     )
     batch_parser.add_argument(
         "-n",

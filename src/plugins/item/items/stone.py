@@ -6,7 +6,9 @@
 独立计时，消耗时优先消耗最早到期的一层；状态到期静默消失。
 
 本模块经框架的黑色诅咒拦截钩子（add_curse_interceptor）实现：在诅咒
-效果执行前消耗一层护盾并发送提示消息，阻止本次自动使用。
+效果执行前消耗一层护盾并发送提示消息，阻止本次自动使用。拦截优先级
+为道具自身的品质（灰色垃圾），品质更高的拦截道具（如「一次性纸箱」）
+会先拦下诅咒。
 """
 
 from nonebot import logger
@@ -25,8 +27,9 @@ from src.plugins.item.core import (
     remove_state,
 )
 
-# 道具编号、状态键前缀、状态显示名与状态持续时长（秒）
+# 道具编号、品质、状态键前缀、状态显示名与状态持续时长（秒）
 _ITEM_ID = "723"
+_QUALITY = Quality.GRAY
 _STATE_KEY_BASE = f"{_ITEM_ID}.shield"
 _STATE_KEY_PREFIX = f"{_STATE_KEY_BASE}."
 _SHIELD_NAME = "玉璋护盾"
@@ -113,13 +116,13 @@ async def _intercept_curse(context: ItemUseContext) -> bool:
     return True
 
 
-add_curse_interceptor(_intercept_curse)
+add_curse_interceptor(_intercept_curse, priority=_QUALITY)
 
 register_item(
     ItemDefinition(
         item_id=_ITEM_ID,
         name="坚如磐石",
-        quality=Quality.GRAY,
+        quality=_QUALITY,
         kind=ItemKind.BUFF,
         description="关键抵挡！",
         effect="使用后获得持续1小时的“玉璋护盾”状态：抵消一次黑色诅咒",

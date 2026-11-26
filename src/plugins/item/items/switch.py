@@ -221,7 +221,7 @@ register_item(
         ),
         condition="自身决斗分数非负，本场决斗没有人使用过720 魂迁",
         timing="决斗发起后结算前",
-        note="我叫章晨则，是名律师。",
+        note="我叫章晨泽，是名律师。",
         accepts_args=True,
         behavior=ItemBehavior(
             check=_can_use,

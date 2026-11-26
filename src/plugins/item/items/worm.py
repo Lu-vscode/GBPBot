@@ -16,21 +16,19 @@
 为"龙"），也可用 /item.680.debug 清除自己的「区」状态；同时持有「区」
 与「龙」时「龙」优先生效。
 
-显示名替换经 Bot.on_calling_api 钩子完成：对群发送接口（send_msg /
-send_group_msg / send_group_forward_msg）的各文本段做名称替换。
-成员显示名在登记状态时快照保存（原名与常规截断形式，见
-_name_variants）；状态持续期间成员修改群昵称属于未覆盖的边界情况。
+显示名替换由 core/naming.py 的群消息改写机制统一完成（本模块只登记
+「区」→“区宝宝”、“龙”→“龙”两条规则）；成员显示名在登记状态时快照
+保存（原名与常规截断形式，见 name_variants），状态持续期间成员修改群
+昵称属于未覆盖的边界情况。多个称呼类状态同时生效时按品质决定优先级
+（蓝色稀有的“改名”优先于“龙”，灰色垃圾的“龙”优先于“区”）。
 """
 
 import random
-import re
 import time
 from dataclasses import dataclass
-from typing import Any
 
 from nonebot import get_bots, logger, on_command
-from nonebot.adapters import Bot as BaseBot
-from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message, MessageSegment
+from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
 from nonebot.rule import is_type
 from nonebot_plugin_apscheduler import scheduler
 
@@ -39,7 +37,6 @@ from src.plugins._shared.onebot import (
     member_display_name,
     send_group_text,
     sender_display_name,
-    truncate_name,
 )
 from src.plugins.item.core import (
     ItemBehavior,
@@ -50,15 +47,16 @@ from src.plugins.item.core import (
     Quality,
     acquire_curse,
     add_item,
+    add_name_rule,
     add_state,
     draw_item_of_quality,
     get_item,
     get_rank_entries,
     get_state,
     list_state_holders,
+    name_variants,
     register_item,
     remove_state,
-    state_version,
 )
 
 # 道具编号
@@ -80,33 +78,10 @@ _DRAGON_DURATION_SECONDS = 86400.0
 _WORM_REPLACEMENT = "区宝宝"
 _DRAGON_REPLACEMENT = "龙"
 
-# 需要按状态改写文本的发送接口：群消息与群合并转发；
-# 私聊消息不涉及群昵称，无需处理
-_REWRITE_APIS = frozenset({"send_msg", "send_group_msg", "send_group_forward_msg"})
-
-
-@dataclass(frozen=True)
-class _GroupRewriter:
-    """一次群内显示名改写的快照：候选名正则与各自的替换文案。"""
-
-    pattern: re.Pattern[str]
-    """候选显示名的替换正则（长名在前，一次扫描完成）。"""
-
-    replacements: dict[str, str]
-    """候选显示名 -> 替换文案（「区」为“区宝宝”，「龙」为“龙”）。"""
-
-    def rewrite(self, text: str) -> str:
-        """返回替换后的文本（替换结果不会再被其它候选名匹配）。"""
-        return self.pattern.sub(lambda match: self.replacements[match.group(0)], text)
-
-
-# 群昵称改写快照的缓存：群号 -> (状态变更序号, 缓存到期时刻, 改写快照)；
-# 无持有者时改写快照为 None（发送热路径直接返回）。状态未变化也没有状态
-# 到期时直接复用，无需遍历群内全部成员状态
-_group_rewriters: dict[int, tuple[int, float, _GroupRewriter | None]] = {}
-
-# 缓存条目上限：群数很多时整体清空重建，避免无限增长
-_GROUP_CACHE_LIMIT = 256
+# 群消息中的称呼改写：持有「区」时称“区宝宝”，持有「龙」时称“龙”；
+# 与其它称呼类道具同时生效时按品质决定优先级（见 core/naming.py）
+add_name_rule(_STATE_KEY, _WORM_REPLACEMENT, priority=Quality.BLACK_CURSE)
+add_name_rule(_DRAGON_STATE_KEY, _DRAGON_REPLACEMENT, priority=Quality.GRAY)
 
 # 区从天降的发放节奏：最多三名其它成员，每分钟发放一份「区」诅咒
 _GRANT_COUNT = 3
@@ -115,194 +90,6 @@ _GRANT_INTERVAL_SECONDS = 60.0
 # 区从天降待发放队列的检查间隔（秒）与机器人离线时的放弃时限（秒）
 _GRANT_CHECK_INTERVAL_SECONDS = 10
 _GRANT_GIVE_UP_SECONDS = 600.0
-
-
-def _name_variants(name: str) -> list[str]:
-    """返回成员显示名的替换候选：原名与常规截断形式（去重）。
-
-    Bot 消息中既可能出现截断后的显示名（大多数插件），也可能出现
-    完整原名（如签到消息），两种形式都作为候选保存。
-    """
-    stripped = name.strip()
-    if not stripped:
-        return []
-    return list(dict.fromkeys((stripped, truncate_name(stripped))))
-
-
-def _as_group_id(value: Any) -> int | None:
-    """把发送参数中的群号转换为 int，缺失或无效时返回 None。"""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str) and value.isdigit():
-        return int(value)
-    return None
-
-
-async def _collect_group_names(group_id: int) -> tuple[dict[str, str], float]:
-    """返回群内状态持有者的显示名 -> 替换文案映射与最早过期时刻。
-
-    「区」与「龙」两种状态的持有者都会改写显示名：先收集「区」再覆盖
-    收集「龙」，同一成员（或同名成员）同时持有两者时按设计让「龙」优先
-    生效。没有到期状态时最早过期时刻为无穷大。
-    """
-    replacements: dict[str, str] = {}
-    deadline = float("inf")
-    for key, replacement in (
-        (_STATE_KEY, _WORM_REPLACEMENT),
-        (_DRAGON_STATE_KEY, _DRAGON_REPLACEMENT),
-    ):
-        for _, state in await list_state_holders(group_id, key):
-            if state.expires_at is not None:
-                deadline = min(deadline, state.expires_at)
-            raw = state.data.get("names")
-            if not isinstance(raw, list):
-                continue
-            for name in raw:
-                if isinstance(name, str) and name:
-                    replacements[name] = replacement
-    return replacements, deadline
-
-
-async def _group_rewriter(group_id: int) -> _GroupRewriter | None:
-    """返回群内显示名的改写快照，没有状态持有者时返回 None。
-
-    结果按状态变更序号与最早过期时刻缓存：状态未变化且没有状态过期
-    时直接复用上次的快照，发送热路径不再遍历群内全部成员状态。
-    状态新增/移除/清理后序号变化（见 core/registry.py 的 state_version），
-    缓存自动失效重建。
-    """
-    now = time.time()
-    version = state_version()
-    cached = _group_rewriters.get(group_id)
-    if cached is not None and cached[0] == version and now < cached[1]:
-        return cached[2]
-    replacements, deadline = await _collect_group_names(group_id)
-    rewriter = None
-    if replacements:
-        names = sorted(replacements, key=len, reverse=True)
-        rewriter = _GroupRewriter(
-            pattern=re.compile("|".join(re.escape(name) for name in names)),
-            replacements=replacements,
-        )
-    if len(_group_rewriters) >= _GROUP_CACHE_LIMIT:
-        _group_rewriters.clear()
-    _group_rewriters[group_id] = (version, deadline, rewriter)
-    return rewriter
-
-
-def _rewrite_text(text: str, rewriter: _GroupRewriter | None) -> str:
-    """把文本中出现的状态持有者显示名替换为对应文案。
-
-    改写快照由 _group_rewriter 提供（候选名长名在前，经一次扫描替换：
-    替换结果不会再被其它候选名匹配）；rewriter 为 None 时原样返回。
-    """
-    if rewriter is None:
-        return text
-    return rewriter.rewrite(text)
-
-
-def _rewritten_message(
-    message: Message, rewriter: _GroupRewriter | None
-) -> Message | None:
-    """返回文本段替换后的新消息；没有发生替换时返回 None。"""
-    segments: list[MessageSegment] = []
-    changed = False
-    for segment in message:
-        text = segment.data.get("text")
-        if segment.type == "text" and isinstance(text, str):
-            replaced = _rewrite_text(text, rewriter)
-            if replaced != text:
-                segments.append(MessageSegment.text(replaced))
-                changed = True
-                continue
-        segments.append(segment)
-    if not changed:
-        return None
-    return Message(segments)
-
-
-async def _rewrite_send_data(data: dict[str, Any]) -> None:
-    """改写一次群发送调用参数中的文本（send_msg / send_group_msg）。
-
-    message 参数为 Message 时以替换后的新消息覆盖、为纯文本字符串
-    时直接覆盖；参数缺失、私聊调用或未发生替换时不改动。
-    """
-    group_id = _as_group_id(data.get("group_id"))
-    if group_id is None:
-        return
-    rewriter = await _group_rewriter(group_id)
-    if rewriter is None:
-        return
-    message = data.get("message")
-    if isinstance(message, Message):
-        rewritten = _rewritten_message(message, rewriter)
-        if rewritten is not None:
-            data["message"] = rewritten
-    elif isinstance(message, str):
-        replaced = _rewrite_text(message, rewriter)
-        if replaced != message:
-            data["message"] = replaced
-
-
-def _rewrite_content_segments(
-    content: list[Any], rewriter: _GroupRewriter | None
-) -> None:
-    """就地改写合并转发节点内容（消息段列表）中的文本段。"""
-    for segment in content:
-        if not isinstance(segment, dict) or segment.get("type") != "text":
-            continue
-        segment_data = segment.get("data")
-        if not isinstance(segment_data, dict):
-            continue
-        text = segment_data.get("text")
-        if isinstance(text, str):
-            segment_data["text"] = _rewrite_text(text, rewriter)
-
-
-async def _rewrite_forward_data(data: dict[str, Any]) -> None:
-    """改写一次群合并转发调用参数中各节点的文本段。
-
-    节点结构为本次调用新构造（见 _shared/onebot/ 的
-    send_group_forward 与帮助插件），就地改写不会有副作用；
-    结构异常时跳过对应节点。
-    """
-    group_id = _as_group_id(data.get("group_id"))
-    if group_id is None:
-        return
-    rewriter = await _group_rewriter(group_id)
-    if rewriter is None:
-        return
-    messages = data.get("messages")
-    if not isinstance(messages, list):
-        return
-    for node in messages:
-        if not isinstance(node, dict):
-            continue
-        node_data = node.get("data")
-        if not isinstance(node_data, dict):
-            continue
-        content = node_data.get("content")
-        if isinstance(content, str):
-            node_data["content"] = _rewrite_text(content, rewriter)
-        elif isinstance(content, list):
-            _rewrite_content_segments(content, rewriter)
-
-
-@Bot.on_calling_api
-async def _rewrite_outgoing(_bot: BaseBot, api: str, data: dict[str, Any]) -> None:
-    """发送群消息前把文本中状态持有者的显示名替换为对应称呼。
-
-    钩子为异步签名，实际只做同步的文本替换：拦截全部群发送接口的
-    参数字典并就地改写，对其它接口与调用无影响。
-    """
-    if api not in _REWRITE_APIS:
-        return
-    if api == "send_group_forward_msg":
-        await _rewrite_forward_data(data)
-    else:
-        await _rewrite_send_data(data)
 
 
 async def _handle_worm_use(context: ItemUseContext) -> None:
@@ -321,7 +108,7 @@ async def _handle_worm_use(context: ItemUseContext) -> None:
         state=ItemState(
             key=_STATE_KEY,
             item_id=_WORM_ID,
-            data={"names": _name_variants(context.user_name)},
+            data={"names": name_variants(context.user_name)},
         ),
         duration_seconds=_DURATION_SECONDS,
     )
@@ -666,7 +453,7 @@ async def handle_item_dragon(bot: Bot, event: GroupMessageEvent) -> None:
         state=ItemState(
             key=_DRAGON_STATE_KEY,
             item_id=_DRAGON_ID,
-            data={"names": _name_variants(name)},
+            data={"names": name_variants(name)},
         ),
         duration_seconds=_DRAGON_DURATION_SECONDS,
     )

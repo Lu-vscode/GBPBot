@@ -81,6 +81,7 @@ async def handle_item_craft(
         event.group_id,
         f"{prefix}，消耗了 {definition_a.label}、{definition_b.label}，"
         f"获得了 {result_labels}。",
+        reply_to=event.message_id,
     )
     user_name = sender_name(event)
     for result in results:

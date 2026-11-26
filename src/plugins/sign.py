@@ -16,6 +16,10 @@
 为成员补上指定日期的签到。补签写入与签到相同的记录，奖励复用签到
 本身的流程（基础分数与道具加成、随机道具抽取），不复制判定逻辑，
 因此补签获得的奖励始终以签到当刻的判定为准。
+
+`/sign.record` 可按日期由近到远查看自己的签到记录（含每次获得的道具
+编号），以合并转发的聊天记录形式发送：首条为累计次数与最近签到日期，
+其余节点按页分条。
 """
 
 from datetime import UTC, datetime
@@ -40,6 +44,7 @@ from sqlalchemy import Integer, String, UniqueConstraint, func, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Mapped, mapped_column
 
+from src.plugins._shared.onebot import send_group_forward
 from src.plugins._shared.services import (
     DuelScoreService,
     GrantedItem,
@@ -57,7 +62,10 @@ if TYPE_CHECKING:
 __plugin_meta__ = PluginMetadata(
     name="签到",
     description="群聊每日签到，每人每天一次，签到成功可获得决斗分数奖励与随机道具",
-    usage="/sign：在本群签到（每人每天一次），签到成功可获得决斗分数奖励与随机道具",
+    usage=(
+        "/sign：在本群签到（每人每天一次），签到成功可获得决斗分数奖励与随机道具；"
+        "/sign.record：以合并转发查看自己的签到记录"
+    ),
     type="application",
     supported_adapters={"~onebot.v11"},
 )
@@ -311,6 +319,21 @@ async def _count_records(group_id: int, user_id: int) -> int:
         return int(await session.scalar(statement) or 0)
 
 
+async def _recent_records(group_id: int, user_id: int, limit: int) -> list[SignRecord]:
+    """返回成员在本群最近的 limit 条签到记录（日期由近到远）。"""
+    statement = (
+        select(SignRecord)
+        .where(
+            SignRecord.group_id == group_id,
+            SignRecord.user_id == user_id,
+        )
+        .order_by(SignRecord.date.desc(), SignRecord.id.desc())
+        .limit(limit)
+    )
+    async with get_session() as session:
+        return list((await session.scalars(statement)).all())
+
+
 async def _try_sign(
     group_id: int,
     user_id: int,
@@ -415,6 +438,69 @@ async def handle_sign(bot: Bot, event: GroupMessageEvent) -> None:
         await _item_service.handle_acquisition(
             bot, event.group_id, event.user_id, name, granted
         )
+
+
+# 签到记录的合并转发节点名与超长记录的分页参数
+_RECORD_NODE_NAME = "签到记录"
+
+# 单个节点最多展示的记录条数（避免单条文本过长）
+_RECORD_PAGE_SIZE = 20
+
+# 最多展示的最近记录条数，更早的记录只计入累计次数
+_RECORD_DISPLAY_LIMIT = 200
+
+# 没有签到记录时的提示文案
+_RECORD_EMPTY = "{name} 在本群还没有签到记录，发送 /sign 即可签到。"
+
+
+def _record_line(record: SignRecord) -> str:
+    """返回一条签到记录的展示文本：日期与本次获得的道具编号。"""
+    if not record.item_id:
+        return f"{record.date} 道具抽取失败"
+    return f"{record.date} 获得道具 {record.item_id}"
+
+
+def _record_nodes(name: str, total: int, records: list[SignRecord]) -> list[str]:
+    """生成签到记录的合并转发节点文本：首条为汇总，其余按页分条。"""
+    lines = [f"{name} 在本群的签到记录：累计签到 {total} 次。"]
+    if records:
+        lines.append(f"最近签到 {records[0].date}。")
+    if total > len(records):
+        lines.append(f"记录较多，以下仅显示最近 {len(records)} 次。")
+    body = [_record_line(record) for record in records]
+    return ["\n".join(lines)] + [
+        "\n".join(body[index : index + _RECORD_PAGE_SIZE])
+        for index in range(0, len(body), _RECORD_PAGE_SIZE)
+    ]
+
+
+# /sign.record 命令：仅限群聊使用
+sign_record_cmd = on_command("sign.record", rule=is_type(GroupMessageEvent))
+
+
+@sign_record_cmd.handle()
+async def handle_sign_record(bot: Bot, event: GroupMessageEvent) -> None:
+    """处理 /sign.record 命令：以合并转发发送自己的签到记录。"""
+    name = _sender_display_name(event)
+    total = await _count_records(event.group_id, event.user_id)
+    if total < 1:
+        await _send_text(
+            bot,
+            event.group_id,
+            _RECORD_EMPTY.format(name=name),
+            reply_to=event.message_id,
+        )
+        return
+    records = await _recent_records(
+        event.group_id, event.user_id, _RECORD_DISPLAY_LIMIT
+    )
+    await send_group_forward(
+        bot,
+        event.group_id,
+        _record_nodes(name, total, records),
+        node_name=_RECORD_NODE_NAME,
+        label="签到记录",
+    )
 
 
 logger.info(f"签到已启用，每次签到决斗分数+{_score_gain}并随机获得一件道具")

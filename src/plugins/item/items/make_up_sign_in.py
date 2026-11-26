@@ -1,7 +1,7 @@
 """道具「补签卡」（编号 996）：白色普通、可选型。
 
 使用 /item.use 996 YYYY-MM-DD 补上指定日期的签到并获得签到奖励；补签
-日期不能早于 2026-10-14、不能晚于今天，已签到的日期不能补签：
+日期不能早于 2026-10-08、不能晚于今天，已签到的日期不能补签：
 
 - 签到记录与奖励由签到插件完成（见 _shared/services/ 的
   SignMakeUpService）：决斗分数按签到当刻的基础分数与道具加成计算，
@@ -35,7 +35,7 @@ from src.plugins.item.core import (
 
 # 道具编号、补签日期的最早日期与参数格式（严格 YYYY-MM-DD）
 _ITEM_ID = "996"
-_EARLIEST_DATE = date(2026, 10, 14)
+_EARLIEST_DATE = date(2026, 10, 8)
 _DATE_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 

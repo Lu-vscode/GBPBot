@@ -11,6 +11,7 @@ iter_items、has_tag 等）、库存与状态 API、使用流程与钩子、抽�
   黑色诅咒获得流程；
 - registry.py：注册表、定义校验、状态显示名与状态变更序号；
 - inventory.py / states.py：库存与状态 API（组合 storage/ 的读写原语）；
+- naming.py：状态驱动的群消息显示名改写（称呼类道具登记规则）；
 - scores.py / sign_bonus.py：决斗分数服务的桥接与签到分数加成；
 - draw.py / craft.py / durability.py：随机抽取、合成与耐久型行为。
 
@@ -57,6 +58,7 @@ from src.plugins.item.core.inventory import (
     snapshot_group_inventory,
     transferable_count,
 )
+from src.plugins.item.core.naming import add_name_rule, name_variants
 from src.plugins.item.core.registry import (
     get_item,
     has_tag,
@@ -115,6 +117,7 @@ __all__ = [
     "add_item",
     "add_item_use_hook",
     "add_items",
+    "add_name_rule",
     "add_state",
     "add_states",
     "add_user_score",
@@ -142,6 +145,7 @@ __all__ = [
     "list_states",
     "list_user_items",
     "move_damaged_instance",
+    "name_variants",
     "purge_expired_states",
     "quality_label",
     "register_item",

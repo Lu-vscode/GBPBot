@@ -98,24 +98,34 @@ async def run_item_use_hooks(context: ItemUseContext) -> None:
 # 依次调用；返回 True 表示本次自动使用被拦截（诅咒失去、效果不执行）
 CurseInterceptor = Callable[["ItemUseContext"], Awaitable[bool]]
 
-# 已注册的拦截器（按注册顺序）
-_curse_interceptors: list[CurseInterceptor] = []
+# 已注册的拦截器（优先级降序，同优先级按注册顺序）
+_curse_interceptors: list[tuple[int, CurseInterceptor]] = []
 
 # 拦截器处理异常（单个拦截器出错时视为未拦截，不影响诅咒执行）
 _CURSE_INTERCEPTOR_ERRORS = (Exception,)
 
 
-def add_curse_interceptor(interceptor: CurseInterceptor) -> None:
+def add_curse_interceptor(
+    interceptor: CurseInterceptor, *, priority: int = Quality.GRAY
+) -> None:
     """注册黑色诅咒自动使用拦截器（同一拦截器重复注册会被忽略）。
 
-    黑色诅咒道具获得后自动使用前（详细信息消息已发送）按注册顺序
-    询问拦截器：第一个返回 True 的拦截器抵消本次自动使用（诅咒道具
-    失去、诅咒效果不执行），其余拦截器不再被调用；全部返回 False 时
-    按正常流程自动使用。拦截器可在此时消耗自己的状态并发送提示消息；
-    单个拦截器抛出的异常只记录错误日志，视为未拦截。
+    黑色诅咒道具获得后自动使用前（详细信息消息已发送）按优先级从高
+    到低询问拦截器：第一个返回 True 的拦截器抵消本次自动使用（诅咒
+    道具失去、诅咒效果不执行），其余拦截器不再被调用；全部返回 False
+    时按正常流程自动使用。拦截器可在此时消耗自己的状态并发送提示
+    消息；单个拦截器抛出的异常只记录错误日志，视为未拦截。
+
+    priority 数值越大越先被询问（同优先级按注册顺序）。道具模块统一
+    传入自身道具的品质（Quality）：品质越高的道具越先拦下诅咒（如
+    白色普通的「一次性纸箱」先于灰色垃圾的「坚如磐石」）；缺省为
+    灰色垃圾品质。
     """
-    if interceptor not in _curse_interceptors:
-        _curse_interceptors.append(interceptor)
+    if any(existing is interceptor for _priority, existing in _curse_interceptors):
+        return
+    _curse_interceptors.append((priority, interceptor))
+    # sort 稳定：同优先级的拦截器保持注册顺序
+    _curse_interceptors.sort(key=lambda entry: -entry[0])
 
 
 async def run_curse_interceptors(context: ItemUseContext) -> bool:
@@ -124,7 +134,7 @@ async def run_curse_interceptors(context: ItemUseContext) -> bool:
     供诅咒获得流程（见 acquire_curse）在诅咒的详细信息消息发送后、
     执行诅咒效果前调用。
     """
-    for interceptor in _curse_interceptors:
+    for _priority, interceptor in _curse_interceptors:
         try:
             if await interceptor(context):
                 return True

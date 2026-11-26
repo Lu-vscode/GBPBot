@@ -39,7 +39,7 @@ src/plugins/
 │   ├── __init__.py   # 主模块：插件元数据、配置注入、服务实例注册、启动日志
 │   ├── config/       # 配置：Config 模型（model.py）与解析后的抽取/合成概率（resolve.py）
 │   ├── storage/      # 存储层：ORM 模型、群锁、库存与状态读写原语
-│   ├── core/         # 道具核心：定义与注册表、库存/状态 API、使用流程、抽取、合成、耐久
+│   ├── core/         # 道具核心：定义与注册表、库存/状态 API、使用流程、抽取、合成、耐久、称呼改写
 │   ├── commands/     # 查看、合成、使用、测试获取指令与用法文案
 │   ├── exchange/     # 交换：请求内存队列（queue.py）与三条交换指令（commands.py）
 │   ├── services.py   # ItemService / SignScoreBonusService 的实现与注册
@@ -193,6 +193,19 @@ class ItemUseContext:
 - `move_damaged_instance(group_id, from_user, to_user, item_id)`：把最早开始耗损的
   副本连同剩余耐久转给另一名成员（供「强塞」127 等转移类道具使用）
 
+### 5.7 群消息称呼改写（`core/naming.py`）
+
+- 道具在导入期调用 `add_name_rule(state_key, replacement, *, priority)` 声明
+  “持有该状态时 Bot 在群消息中如何称呼持有者”：`replacement` 为固定文案或
+  由状态计算文案的函数；`priority` 一般传入道具品质（数值越大越优先，同优先级
+  按注册顺序）
+- 候选显示名在登记状态时用 `name_variants(name)` 快照保存到状态附加数据的
+  `names` 字段（原名与截断形式）；经 `Bot.on_calling_api` 对 `send_msg` /
+  `send_group_msg` / `send_group_forward_msg` 的文本段做一次替换扫描
+  （候选名长名在前，替换结果不会被再次匹配）
+- 多个状态同时生效时按优先级覆盖（130“改名”> 680“龙”> 678“区”）；同一
+  显示名对应多名成员时后收集者生效；状态持续期间成员修改群昵称不会被跟踪
+
 ## 6. 指令与流程
 
 所有指令仅限群聊（`is_type(GroupMessageEvent)`），错误提示引用触发消息，成功播报不带引用。
@@ -218,8 +231,12 @@ class ItemUseContext:
 ### 6.3 诅咒获得流程（`handle_acquisition`）
 
 对黑色诅咒：先以合并转发发送一条消息展示完整信息（单节点，节点名"道具详情"，
-前缀"你获得了黑色诅咒道具：110 -1！"），随后转交给道具的行为块 `use` 自动使用
-（110 发"黑色诅咒生效，你的决斗分数-1。"）。
+前缀"你获得了黑色诅咒道具：110 -1！"），随后按优先级从高到低询问黑色诅咒
+拦截器（`add_curse_interceptor`，数值越大越先；同优先级按注册顺序）。道具以
+自身品质（Quality）作为优先级，因此高品质道具优先拦下诅咒（如白色普通的
+「一次性纸箱」先于灰色垃圾的「坚如磐石」）；任一个返回 True 即抵消本次自动
+使用，全部未拦截时转交给道具的行为块 `use` 自动使用
+（110 发"黑色诅咒生效，你的决斗分数-1。"）。拦截器自行消耗自己的状态。
 普通道具该方法为空操作（供 sign 无差别调用）。
 
 ### 6.4 合成：`/item.craft <编号1> <编号2>`
