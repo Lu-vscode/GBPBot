@@ -3,7 +3,8 @@
 模型偶尔会用 Markdown 代码块包裹结果或在 JSON 前后带上说明文字，因此
 先剥离代码块围栏、截取第一个左花括号到最后一个右花括号之间的内容再解析；
 无法得到可用的 allowed 字段时抛出 ModerationUnavailableError（由调用方
-决定放行还是拦截），保证不会把解析失败当成"通过"静默放过。
+决定放行还是拦截），保证不会把解析失败当成"通过"静默放过。类别白名单
+由调用方按模态传入（文本 / 图片各一套）。
 """
 
 import json
@@ -52,8 +53,10 @@ def _as_bool(value: object) -> bool | None:
     return None
 
 
-def _as_categories(value: object) -> tuple[str, ...]:
-    """归一化违规类别：只保留审核标准中的类别名，去重并保持原顺序。"""
+def _as_categories(
+    value: object, categories_whitelist: tuple[str, ...]
+) -> tuple[str, ...]:
+    """归一化违规类别：只保留白名单中的类别名，去重并保持原顺序。"""
     if isinstance(value, str):
         value = [value]
     if not isinstance(value, list):
@@ -63,7 +66,7 @@ def _as_categories(value: object) -> tuple[str, ...]:
         if not isinstance(entry, str):
             continue
         name = entry.strip()
-        if name not in CATEGORIES:
+        if name not in categories_whitelist:
             if name:
                 logger.debug(f"内容审核返回了未知类别 {name!r}，已忽略")
             continue
@@ -79,8 +82,14 @@ def _as_reason(value: object) -> str:
     return value.strip()[:MAX_REASON_LENGTH]
 
 
-def parse_result(raw: str) -> ModerationResult:
+def parse_result(
+    raw: str, categories: tuple[str, ...] = CATEGORIES
+) -> ModerationResult:
     """把模型输出解析为审核结果。
+
+    参数:
+        raw: 模型返回的原始文本。
+        categories: 该模态的类别白名单，白名单外的类别名会被丢弃。
 
     异常:
         ModerationUnavailableError: 输出为空、不是 JSON 对象或缺少可用的
@@ -104,9 +113,9 @@ def parse_result(raw: str) -> ModerationResult:
         raise ModerationUnavailableError(message)
     if allowed:
         return ModerationResult(allowed=True)
-    categories = _as_categories(data.get("categories"))
+    matched = _as_categories(data.get("categories"), categories)
     return ModerationResult(
         allowed=False,
-        categories=categories,
+        categories=matched,
         reason=_as_reason(data.get("reason")),
     )

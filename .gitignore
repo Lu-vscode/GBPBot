@@ -165,4 +165,7 @@ dmypy.json
 # 压力测试运行产物（localstore 临时数据；报告日志由上方 *.log 规则忽略）
 /legacy/stress/.stress_tmp_data/
 
+# 已归档插件的配置留档（含群号等本地配置）
+/legacy/real_name_group.env
+
 # End of https://www.toptal.com/developers/gitignore/api/python

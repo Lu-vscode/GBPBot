@@ -3,6 +3,7 @@
 > 依据：`docs/design/item.md`（已由用户明确要求按该文档开发）。
 > 本文档由 agent 编写，是本次实现（item 插件包 + duel 深度重构）的完整设计记录；
 > 未在 `docs/design/item.md` 中明确、由本次实现决定的细节均记录在此，供后续维护参考。
+> 注：签到文案后续已改为代码内置（不再经 SIGN_TEXT_* 配置），credits 数量由 sign 的 SIGN_CREDITS 配置；本文中关于 SIGN_TEXT_* 的描述为当时方案。
 
 ## 1. 背景与目标
 

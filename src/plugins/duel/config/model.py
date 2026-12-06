@@ -98,46 +98,7 @@ class Config(BaseModel):
     也可直接填写纯数字表示恒定概率（如 0 恒不接受、0.5 恒 50%）。
     """
 
-    duel_text_self: str | None = None
-    """向自己发起决斗时的提示文案。"""
-
-    duel_text_bot: str | None = None
-    """向决斗机器人名单中的机器人发起决斗时的提示文案。"""
-
-    duel_text_accepted: str | None = None
-    """接受决斗邀请的提示文案，占位符 {accepter}、{challenger}。"""
-
-    duel_text_challenged: str | None = None
-    """发起决斗等待对方接受时的提示文案，占位符 {challenger}、{opponent}。"""
-
-    duel_text_rejected: str | None = None
-    """拒绝决斗邀请的提示文案，占位符 {rejecter}、{challenger}。"""
-
-    duel_text_not_challenged: str | None = None
-    """对方未向自己发起决斗时的提示文案，占位符 {challenger}。"""
-
-    duel_text_win: str | None = None
-    """决出胜负时的提示文案，占位符 {winner}、{loser}。"""
-
-    duel_text_draw: str | None = None
-    """平局时的提示文案，占位符 {player_a}、{player_b}。"""
-
-    duel_text_timeout: str | None = None
-    """决斗超时结束时的提示文案，占位符 {player_a}、{player_b}。"""
-
-    @field_validator(
-        "duel_bot_accept_func",
-        "duel_text_self",
-        "duel_text_bot",
-        "duel_text_accepted",
-        "duel_text_challenged",
-        "duel_text_rejected",
-        "duel_text_not_challenged",
-        "duel_text_win",
-        "duel_text_draw",
-        "duel_text_timeout",
-        mode="before",
-    )
+    @field_validator("duel_bot_accept_func", mode="before")
     @classmethod
     def scalar_as_text(cls, value: Any) -> Any:
         """把 JSON 解码产生的数值/布尔值转回字符串，空字符串视为未配置。

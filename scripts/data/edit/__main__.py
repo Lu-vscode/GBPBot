@@ -14,7 +14,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import _inventory, _pipeline, _scores, _signs, _states
+from . import _image_credits, _inventory, _pipeline, _scores, _signs, _states
 
 # 受支持的数据表注册表：(表名, 展示名, 数据模块)
 _SUPPORTED_TABLES = (
@@ -22,6 +22,7 @@ _SUPPORTED_TABLES = (
     (_inventory.TABLE, _inventory.LABEL, _inventory),
     (_states.TABLE, _states.LABEL, _states),
     (_signs.TABLE, _signs.LABEL, _signs),
+    (_image_credits.TABLE, _image_credits.LABEL, _image_credits),
 )
 
 _TABLE_NAMES = [name for name, _, _ in _SUPPORTED_TABLES]

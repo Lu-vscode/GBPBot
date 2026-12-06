@@ -1,4 +1,4 @@
-"""群聊消息发送：文本消息与合并转发消息。
+"""群聊消息发送：文本消息、图片与合并转发消息。
 
 发送均以消息段构造，避免文案被协议端解析为 CQ 码；失败只记录日志，
 不影响调用方流程。
@@ -28,6 +28,34 @@ async def send_group_text(
     if reply_to is not None:
         segments.append(MessageSegment.reply(reply_to))
     segments.append(MessageSegment.text(text))
+    try:
+        await bot.call_api(
+            "send_group_msg", group_id=group_id, message=Message(segments)
+        )
+    except (ActionFailed, NetworkError) as exc:
+        logger.warning(f"发送{label}失败（群 {group_id}）：{exc}")
+        return False
+    return True
+
+
+async def send_group_image(
+    bot: Bot,
+    group_id: int,
+    image: bytes,
+    reply_to: int | None = None,
+    *,
+    label: str = "图片",
+) -> bool:
+    """向群聊发送一张图片，返回是否发送成功。
+
+    图片以 bytes 交给适配器编码为 base64 内联数据（NapCat 在 Docker 中时
+    无法读取宿主临时文件，因此不使用本地路径）。reply_to 非空时附带引用。
+    label 仅用于失败日志（如"图片编辑结果"）。
+    """
+    segments: list[MessageSegment] = []
+    if reply_to is not None:
+        segments.append(MessageSegment.reply(reply_to))
+    segments.append(MessageSegment.image(image))
     try:
         await bot.call_api(
             "send_group_msg", group_id=group_id, message=Message(segments)

@@ -43,7 +43,7 @@ settling 事件的处理器可接管结算），机器人接受概率函数服�
 本插件为包子包结构（由原单文件 duel.py 拆分而来），本模块只负责插件
 元数据、跨插件服务注册与启动日志：
 
-- config/：配置模型与解析后的数值（model.py、values.py）、可配置文案
+- config/：配置模型与解析后的数值（model.py、values.py）、内置文案
   与 text()（texts.py）、机器人接受概率表达式的沙箱校验
   （accept_expr.py）；
 - core/：决斗值对象与内存存储（duel.py、store.py）、猜拳表情解析

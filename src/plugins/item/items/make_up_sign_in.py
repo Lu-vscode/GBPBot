@@ -3,6 +3,9 @@
 使用 /item.use 996 YYYY-MM-DD 补上指定日期的签到并获得签到奖励；补签
 日期不能早于 2026-10-08、不能晚于今天，已签到的日期不能补签：
 
+- 签到插件是硬依赖：本模块导入时 require("sign") 并
+  require_service(SignMakeUpService)，签到服务不可用时道具模块加载失败，
+  不再有运行期“补签服务不可用”的兜底；
 - 签到记录与奖励由签到插件完成（见 _shared/services/ 的
   SignMakeUpService）：决斗分数按签到当刻的基础分数与道具加成计算，
   随机道具与签到共用同一套抽取与登记流程，本道具不复制这些判定；
@@ -16,12 +19,15 @@ import re
 from datetime import UTC, date, datetime
 
 from nonebot import logger
+from nonebot.plugin import require
+
+require("src.plugins.sign")
 
 from src.plugins._shared.services import (
     GrantedItem,
     ItemService,
     SignMakeUpService,
-    get_service,
+    require_service,
 )
 from src.plugins.item.core import (
     ItemBehavior,
@@ -32,6 +38,9 @@ from src.plugins.item.core import (
     add_item,
     register_item,
 )
+
+# 补签服务的硬依赖：签到插件加载时已注册，缺失时本模块直接加载失败
+_sign_service = require_service(SignMakeUpService)
 
 # 道具编号、补签日期的最早日期与参数格式（严格 YYYY-MM-DD）
 _ITEM_ID = "996"
@@ -87,10 +96,9 @@ async def _can_use(context: ItemUseContext) -> str | None:
     target, error = _checked_date(context)
     if target is None:
         return error
-    service = get_service(SignMakeUpService)
-    if service is None:
-        return "补签服务不可用（签到插件未加载），本次未消耗。"
-    if await service.has_record(context.group_id, context.user_id, target.isoformat()):
+    if await _sign_service.has_record(
+        context.group_id, context.user_id, target.isoformat()
+    ):
         return f"你在 {target.isoformat()} 已经签到过了，无需补签。"
     return None
 
@@ -115,13 +123,7 @@ async def _handle_granted_item(context: ItemUseContext, granted: GrantedItem) ->
     普通道具已由签到插件写入库存，这里只处理黑色诅咒；须在本道具的
     文案发送之后调用，保证消息顺序为补签文案 → 诅咒详情。
     """
-    service = get_service(ItemService)
-    if service is None:  # 不可达：主模块在插件加载期注册道具服务
-        logger.error(
-            f"补签获得的道具 {granted.item_id} 无法自动处理"
-            f"（群 {context.group_id}，成员 {context.user_id}）：道具服务未注册"
-        )
-        return
+    service = require_service(ItemService)
     await service.handle_acquisition(
         context.bot, context.group_id, context.user_id, context.user_name, granted
     )
@@ -133,23 +135,24 @@ async def _handle_use(context: ItemUseContext) -> None:
     if target is None:  # 不可达：can_use 已校验参数
         return
     date_text = target.isoformat()
-    service = get_service(SignMakeUpService)
-    if service is None:  # 不可达：can_use 已校验服务可用
-        await _refund(context, "补签服务不可用")
-        return
-    result = await service.make_up(
+    result = await _sign_service.make_up(
         context.group_id, context.user_id, context.user_name, date_text
     )
     if not result.signed:
         await _refund(context, f"{date_text} 已有签到记录")
         return
-    if result.granted is None:
-        gained_text = "道具抽取失败"
+    parts: list[str] = []
+    if result.score_gain > 0:
+        parts.append(f"决斗分数+{result.score_gain}")
+    if result.granted is not None:
+        parts.append(f"获得道具 {result.granted.item_id} {result.granted.item_name}")
     else:
-        gained_text = f"获得道具 {result.granted.item_id} {result.granted.item_name}"
+        parts.append("道具抽取失败")
+    if result.credits_gain > 0:
+        parts.append(f"credits+{result.credits_gain}")
     await context.send(
         f"{context.user_name} 使用 {context.item.label} 补上了 {date_text} 的签到："
-        f"决斗分数+{result.score_gain}，{gained_text}。"
+        f"{'，'.join(parts)}。"
     )
     if result.granted is not None:
         await _handle_granted_item(context, result.granted)

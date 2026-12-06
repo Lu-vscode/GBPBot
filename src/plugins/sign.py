@@ -3,25 +3,30 @@
 在群聊中发送 `/sign` 进行每日签到：每人每天在本群可签到一次（以本地
 时区的自然日为准，0 点后重置）。签到记录落在数据库表 `gbp_sign_record`，
 以 `(群号, 成员 QQ 号, 签到日期)` 唯一约束保证当天只有一条记录（并发
-签到由插入冲突判定，不依赖进程内同步段）；签到成功可获得决斗分数奖励
-（默认 1 分，SIGN_SCORE 可配置）与一件随机道具。
+签到由插入冲突判定，不依赖进程内同步段）。
 
-与决斗、道具插件的交互通过跨插件服务实现（见 _shared/services/）：
-加载时用 require("duel")、require("item") 声明依赖，确保分数与道具
-服务提供方已加载并完成注册；签到时经服务注册中心取用分数服务增加
-决斗分数（基础分数与道具加成之和），取用道具服务发放随机道具（黑色
-诅咒由道具服务在签到文案之后完成信息播报与自动使用）。
+决斗、道具与图片编辑都是可选依赖：签到成功时按各服务是否已注册决定
+发放哪些奖励，缺失的服务只跳过对应奖励，不影响签到本身；签到文案由
+代码按实际发放的奖励拼接，不再经环境变量配置。每次签到的基础决斗
+分数由 SIGN_SCORE 配置（默认 1），图片编辑 credits 由 SIGN_CREDITS
+配置（默认 10，图片编辑插件可用时生效）。
+
+与决斗、道具、图片编辑插件的交互通过跨插件服务实现（见
+_shared/services/）：签到时惰性 get_service 取用分数服务（基础分数与
+道具加成之和）、道具服务（随机道具，黑色诅咒由道具服务在签到文案之后
+完成信息播报与自动使用）与图片编辑 credits 服务。
 
 本插件同时对外提供补签服务（SignMakeUpService）：供「补签卡」等道具
 为成员补上指定日期的签到。补签写入与签到相同的记录，奖励复用签到
-本身的流程（基础分数与道具加成、随机道具抽取），不复制判定逻辑，
-因此补签获得的奖励始终以签到当刻的判定为准。
+本身的流程，不复制判定逻辑，因此补签获得的奖励始终以签到当刻的判定
+为准。
 
 `/sign.record` 可按日期由近到远查看自己的签到记录（含每次获得的道具
 编号），以合并转发的聊天记录形式发送：首条为累计次数与最近签到日期，
 其余节点按页分条。
 """
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
@@ -48,12 +53,13 @@ from src.plugins._shared.onebot import send_group_forward
 from src.plugins._shared.services import (
     DuelScoreService,
     GrantedItem,
+    ImageCreditsService,
     ItemService,
     MakeUpResult,
     SignMakeUpService,
     SignScoreBonusService,
+    get_service,
     register_service,
-    require_service,
 )
 
 if TYPE_CHECKING:
@@ -61,9 +67,13 @@ if TYPE_CHECKING:
 
 __plugin_meta__ = PluginMetadata(
     name="签到",
-    description="群聊每日签到，每人每天一次，签到成功可获得决斗分数奖励与随机道具",
+    description=(
+        "群聊每日签到，每人每天一次，按已加载的插件发放决斗分数、"
+        "随机道具与图片编辑 credits"
+    ),
     usage=(
-        "/sign：在本群签到（每人每天一次），签到成功可获得决斗分数奖励与随机道具；"
+        "/sign：在本群签到（每人每天一次），按已加载的插件发放决斗分数、"
+        "随机道具与图片编辑 credits；"
         "/sign.record：以合并转发查看自己的签到记录"
     ),
     type="application",
@@ -98,43 +108,27 @@ class SignRecord(Model):
 # 每次签到获得的决斗分数默认值
 _DEFAULT_SCORE_GAIN = 1
 
-# 文档中直接出现的文案对应的默认值，键与 SIGN_TEXT_* 配置一一对应
-# （配置项名 = "sign_text_" + 键）
-_TEXT_DEFAULTS = {
-    "success": "签到成功！决斗分数+{score}，获得道具 {item}。",
-    "success_no_item": "签到成功！决斗分数+{score}，道具抽取失败。",
-    "duplicate": "今天已经签到过了，明天再来吧。",
-}
+# 每次签到发放的图片编辑 credits 默认值
+_DEFAULT_CREDITS_GAIN = 10
 
-# 每条文案允许使用的占位符，启动时校验配置的文案与占位符是否匹配
-_TEXT_FIELDS = {
-    "success": ("score", "item"),
-    "success_no_item": ("score",),
-    "duplicate": (),
-}
+# 当天已签到时重复签到的提示文案（内置，不经 env 配置）
+_TEXT_DUPLICATE = "今天已经签到过了，明天再来吧。"
 
 
 class Config(BaseModel):
     """签到插件配置。
 
     可在 `.env.{environment}` 文件中通过 `SIGN_*` 系列变量配置，
-    缺失或为空时使用默认行为（每次签到 1 分、内置文案）。
+    缺失或为空时使用默认行为（每次签到 1 分、10 credits；文案内置）。
     """
 
     sign_score: int | None = None
     """每次签到获得的决斗分数（正整数），默认 1。"""
 
-    sign_text_success: str | None = None
-    """签到成功且获得道具时的提示文案，占位符 {score} 获得的决斗分数、
-    {item} 获得的道具（形如"111 +1"）。"""
+    sign_credits: int | None = None
+    """每次签到发放的图片编辑 credits（正整数），默认 10。"""
 
-    sign_text_success_no_item: str | None = None
-    """签到成功但道具抽取失败时的提示文案，占位符 {score} 获得的决斗分数。"""
-
-    sign_text_duplicate: str | None = None
-    """当天已签到时重复签到的提示文案。"""
-
-    @field_validator("sign_score", mode="before")
+    @field_validator("sign_score", "sign_credits", mode="before")
     @classmethod
     def invalid_int_as_none(cls, value: Any, info: ValidationInfo) -> Any:
         """将空字符串或无法解析为整数的值视为未配置，避免插件加载失败。"""
@@ -172,43 +166,21 @@ def _score_gain_or_default(value: int | None) -> int:
 _score_gain = _score_gain_or_default(plugin_config.sign_score)
 
 
-def _text_or_default(key: str, configured: str | None) -> str:
-    """校验并返回配置的文案，缺失或占位符格式无效时使用默认文案。"""
-    default = _TEXT_DEFAULTS[key]
-    text = (configured or "").strip()
-    if not text:
-        return default
-    try:
-        text.format(**dict.fromkeys(_TEXT_FIELDS[key], "占位"))
-    except (IndexError, KeyError, ValueError) as exc:
+def _credits_gain_or_default(value: int | None) -> int:
+    """返回每次签到发放的图片编辑 credits，未配置或非正数时使用默认值。"""
+    if value is None:
+        return _DEFAULT_CREDITS_GAIN
+    if value < 1:
         logger.warning(
-            f"签到配置 SIGN_TEXT_{key.upper()} 的占位符格式无效"
-            f"（{exc}），已使用默认文案"
+            f"签到配置 SIGN_CREDITS={value} 无效（需为正整数），"
+            f"已使用默认值 {_DEFAULT_CREDITS_GAIN}"
         )
-        return default
-    return text
+        return _DEFAULT_CREDITS_GAIN
+    return value
 
 
-# 全部签到文案：文案键 -> 最终使用的文案（配置或默认值）
-_texts = {
-    key: _text_or_default(key, getattr(plugin_config, f"sign_text_{key}"))
-    for key in _TEXT_DEFAULTS
-}
-
-
-def _text(key: str, **kwargs: Any) -> str:
-    """取出文案并填充占位符。"""
-    return _texts[key].format(**kwargs)
-
-
-# 加载时依赖声明：签到奖励由决斗插件的分数服务发放、道具由道具插件的
-# 道具服务发放（见 _shared/services/）。require 保证提供方插件先完成
-# 加载、服务已完成注册；服务缺失时插件加载失败并给出明确日志
-require("duel")
-require("item")
-_score_service = require_service(DuelScoreService)
-_item_service = require_service(ItemService)
-_score_bonus_service = require_service(SignScoreBonusService)
+# 每次签到发放的图片编辑 credits
+_credits_gain = _credits_gain_or_default(plugin_config.sign_credits)
 
 
 class _SignMakeUpService(SignMakeUpService):
@@ -226,10 +198,13 @@ class _SignMakeUpService(SignMakeUpService):
         self, group_id: int, user_id: int, name: str, date: str
     ) -> MakeUpResult:
         """为成员补上指定日期的签到并发放签到奖励（已签到时不算补签）。"""
-        signed, granted, gain = await _try_sign(
-            group_id, user_id, name, date, makeup=True
+        result = await _try_sign(group_id, user_id, name, date, makeup=True)
+        return MakeUpResult(
+            signed=result.signed,
+            score_gain=result.score_gain,
+            granted=result.granted,
+            credits_gain=result.credits_gain,
         )
-        return MakeUpResult(signed=signed, score_gain=gain, granted=granted)
 
 
 # 将补签能力注册为跨插件服务，供「补签卡」等道具为成员补上历史签到
@@ -253,6 +228,40 @@ def _sender_display_name(event: GroupMessageEvent) -> str:
 
 # 奖励发放阶段的异常（单个步骤失败时只记日志，不回滚已写入的签到记录）
 _REWARD_ERRORS = (Exception,)
+
+
+@dataclass(frozen=True)
+class SignResult:
+    """一次签到的结果（用于拼接文案与补签服务返回）。"""
+
+    signed: bool
+    """是否签到成功（当天已签到时为 False）。"""
+
+    granted: GrantedItem | None
+    """获得的随机道具（道具服务缺失/抽取失败时为 None）。"""
+
+    score_gain: int
+    """实际发放的决斗分数（分数服务缺失/发放失败时为 0）。"""
+
+    credits_gain: int
+    """实际发放的图片编辑 credits（服务缺失/发放失败时为 0）。"""
+
+    item_available: bool
+    """道具服务是否可用（用于区分“未加载道具插件”与“抽取失败”）。"""
+
+
+def _reward_parts(result: SignResult) -> list[str]:
+    """按实际发放的奖励拼接文案片段（缺失的依赖直接省略）。"""
+    parts: list[str] = []
+    if result.score_gain > 0:
+        parts.append(f"决斗分数+{result.score_gain}")
+    if result.granted is not None:
+        parts.append(f"获得道具 {result.granted.item_id} {result.granted.item_name}")
+    elif result.item_available:
+        parts.append("道具抽取失败")
+    if result.credits_gain > 0:
+        parts.append(f"credits+{result.credits_gain}")
+    return parts
 
 
 async def _insert_record(group_id: int, user_id: int, date: str) -> bool:
@@ -334,6 +343,70 @@ async def _recent_records(group_id: int, user_id: int, limit: int) -> list[SignR
         return list((await session.scalars(statement)).all())
 
 
+async def _grant_score(group_id: int, user_id: int, name: str, action: str) -> int:
+    """发放决斗分数（分数服务可用时），返回实际发放的分数。"""
+    gain = _score_gain
+    bonus_service = get_service(SignScoreBonusService)
+    if bonus_service is not None:
+        try:
+            gain += await bonus_service.extra_score(group_id, user_id)
+        except _REWARD_ERRORS as exc:
+            logger.error(f"签到分数加成的服务调用出错，本次按基础分数发放：{exc!r}")
+    score_service = get_service(DuelScoreService)
+    if score_service is None:
+        return 0
+    try:
+        await score_service.add_score(group_id, user_id, name, gain)
+    except _REWARD_ERRORS as exc:
+        logger.error(
+            f"群 {group_id} 成员 {user_id}（{name}）的{action}决斗分数发放失败，"
+            f"记录已写入且不补发：{exc!r}"
+        )
+        return 0
+    return gain
+
+
+async def _grant_item(
+    group_id: int, user_id: int, name: str, date: str, action: str
+) -> tuple[GrantedItem | None, bool]:
+    """发放随机道具（道具服务可用时），返回 (道具, 道具服务是否可用)。"""
+    item_service = get_service(ItemService)
+    if item_service is None:
+        return None, False
+    try:
+        granted = await item_service.grant_random(group_id, user_id, name)
+    except _REWARD_ERRORS as exc:
+        logger.error(
+            f"群 {group_id} 成员 {user_id}（{name}）的{action}道具发放失败，"
+            f"记录已写入且不补发：{exc!r}"
+        )
+        return None, True
+    if granted is not None:
+        try:
+            await _set_record_item(group_id, user_id, date, granted.item_id)
+        except _REWARD_ERRORS as exc:
+            logger.error(
+                f"回填签到道具编号失败（群 {group_id}，成员 {user_id}）：{exc!r}"
+            )
+    return granted, True
+
+
+async def _grant_credits(group_id: int, user_id: int, name: str, action: str) -> int:
+    """发放图片编辑 credits（服务可用且配置为正时），返回实际发放数量。"""
+    credits_service = get_service(ImageCreditsService)
+    if credits_service is None or _credits_gain <= 0:
+        return 0
+    try:
+        await credits_service.add_credits(group_id, user_id, _credits_gain)
+    except _REWARD_ERRORS as exc:
+        logger.error(
+            f"群 {group_id} 成员 {user_id}（{name}）的{action} credits "
+            f"发放失败，记录已写入且不补发：{exc!r}"
+        )
+        return 0
+    return _credits_gain
+
+
 async def _try_sign(
     group_id: int,
     user_id: int,
@@ -341,55 +414,50 @@ async def _try_sign(
     date: str,
     *,
     makeup: bool = False,
-) -> tuple[bool, GrantedItem | None, int]:
-    """尝试为成员签到，返回 (是否签到成功, 道具发放结果, 获得的决斗分数)。
+) -> SignResult:
+    """尝试为成员签到，返回本次签到结果。
 
     先写入 date 对应的签到记录（唯一约束判定是否重复签到）；写入成功
-    后向分数服务发放决斗分数（基础分数与道具加成之和，加成见
-    SignScoreBonusService）、经道具服务发放随机道具并回填本次记录的
-    道具编号。奖励发放中途出错时保留"已签到但未发奖"的状态（比
-    重复领奖安全）并只记录错误日志；该日期已签到时不做任何修改，
-    返回 (False, None, 0)。
+    后按各跨插件服务是否已注册发放奖励：决斗分数（基础分数与道具加成
+    之和）、随机道具、图片编辑 credits。缺失的服务只跳过对应奖励；
+    单个奖励发放失败只记日志，不影响其它奖励与已写入的记录。该日期
+    已签到时不做任何修改，返回 signed=False。
 
     makeup 为 True 表示本次是补签（写入的是 date 指定的历史日期）：
     流程与签到完全一致，只影响日志文案——补签的奖励因此总以签到当刻
     的判定为准（见 SignMakeUpService）。
     """
     if not await _insert_record(group_id, user_id, date):
-        return False, None, 0
-    action = "补签" if makeup else "签到"
-    gain = _score_gain
-    try:
-        gain += await _score_bonus_service.extra_score(group_id, user_id)
-    except _REWARD_ERRORS as exc:
-        logger.error(f"签到分数加成的服务调用出错，本次按基础分数发放：{exc!r}")
-    awarded = 0
-    granted: GrantedItem | None = None
-    try:
-        await _score_service.add_score(group_id, user_id, name, gain)
-        awarded = gain
-        granted = await _item_service.grant_random(group_id, user_id, name)
-        if granted is not None:
-            await _set_record_item(group_id, user_id, date, granted.item_id)
-    except _REWARD_ERRORS as exc:
-        logger.error(
-            f"群 {group_id} 成员 {user_id}（{name}）的{action}奖励发放失败，"
-            f"记录已写入且不补发：{exc!r}"
+        return SignResult(
+            signed=False,
+            granted=None,
+            score_gain=0,
+            credits_gain=0,
+            item_available=False,
         )
+    action = "补签" if makeup else "签到"
+    awarded = await _grant_score(group_id, user_id, name, action)
+    granted, item_available = await _grant_item(group_id, user_id, name, date, action)
+    credits_gain = await _grant_credits(group_id, user_id, name, action)
+
+    result = SignResult(
+        signed=True,
+        granted=granted,
+        score_gain=awarded,
+        credits_gain=credits_gain,
+        item_available=item_available,
+    )
     try:
         total = await _count_records(group_id, user_id)
     except _REWARD_ERRORS as exc:
         logger.error(f"读取累计签到次数失败（群 {group_id}，成员 {user_id}）：{exc!r}")
         total = 0
-    if granted is None:
-        item_text = "，道具抽取失败"
-    else:
-        item_text = f"，获得道具 {granted.item_id} {granted.item_name}"
+    reward_text = "，".join(_reward_parts(result))
     logger.info(
         f"群 {group_id} 成员 {user_id}（{name}）{action}成功"
-        f"（累计 {total} 次），决斗分数+{awarded}{item_text}"
+        f"（累计 {total} 次）" + (f"，{reward_text}" if reward_text else "")
     )
-    return True, granted, awarded
+    return result
 
 
 async def _send_text(
@@ -414,30 +482,26 @@ sign_cmd = on_command("sign", rule=is_type(GroupMessageEvent))
 
 @sign_cmd.handle()
 async def handle_sign(bot: Bot, event: GroupMessageEvent) -> None:
-    """处理 /sign 命令：每日签到，成功时发放决斗分数与随机道具。"""
+    """处理 /sign 命令：每日签到，按已加载的插件发放奖励。"""
     name = _sender_display_name(event)
     # 当天唯一性由记录的唯一约束保证：并发签到只有一个事件能写入记录
-    signed, granted, gain = await _try_sign(
-        event.group_id, event.user_id, name, _current_date()
-    )
-    if not signed:
+    result = await _try_sign(event.group_id, event.user_id, name, _current_date())
+    if not result.signed:
         logger.debug(f"群 {event.group_id} 成员 {event.user_id} 今天已签到，跳过")
         await _send_text(
-            bot, event.group_id, _text("duplicate"), reply_to=event.message_id
+            bot, event.group_id, _TEXT_DUPLICATE, reply_to=event.message_id
         )
         return
-    if granted is None:
-        text = _text("success_no_item", score=gain)
-    else:
-        text = _text(
-            "success", score=gain, item=f"{granted.item_id} {granted.item_name}"
-        )
+    parts = _reward_parts(result)
+    text = "签到成功！" + ("，".join(parts) + "。" if parts else "")
     await _send_text(bot, event.group_id, text, reply_to=event.message_id)
-    if granted is not None:
-        # 先发送签到文案，再由道具服务处理黑色诅咒的信息播报与自动使用
-        await _item_service.handle_acquisition(
-            bot, event.group_id, event.user_id, name, granted
-        )
+    if result.granted is not None:
+        item_service = get_service(ItemService)
+        if item_service is not None:
+            # 先发送签到文案，再由道具服务处理黑色诅咒的信息播报与自动使用
+            await item_service.handle_acquisition(
+                bot, event.group_id, event.user_id, name, result.granted
+            )
 
 
 # 签到记录的合并转发节点名与超长记录的分页参数
@@ -456,7 +520,7 @@ _RECORD_EMPTY = "{name} 在本群还没有签到记录，发送 /sign 即可签�
 def _record_line(record: SignRecord) -> str:
     """返回一条签到记录的展示文本：日期与本次获得的道具编号。"""
     if not record.item_id:
-        return f"{record.date} 道具抽取失败"
+        return f"{record.date} 未获得道具"
     return f"{record.date} 获得道具 {record.item_id}"
 
 
@@ -503,4 +567,7 @@ async def handle_sign_record(bot: Bot, event: GroupMessageEvent) -> None:
     )
 
 
-logger.info(f"签到已启用，每次签到决斗分数+{_score_gain}并随机获得一件道具")
+logger.info(
+    f"签到已启用，基础决斗分数+{_score_gain}、图片编辑 credits+{_credits_gain}；"
+    "决斗、道具、图片编辑奖励按对应插件是否加载发放"
+)

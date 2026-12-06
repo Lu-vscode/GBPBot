@@ -44,6 +44,9 @@ class MakeUpResult:
     granted: GrantedItem | None = None
     """本次补签获得的随机道具（抽取失败或未补签时为 None；黑色诅咒不在库存内）。"""
 
+    credits_gain: int = 0
+    """本次补签发放的图片编辑 credits（未发放或未补签时为 0）。"""
+
 
 @runtime_checkable
 class SignMakeUpService(Protocol):

@@ -1,33 +1,49 @@
 """内容审核服务的实现（契约见 _shared/services/moderation.py）。
 
-审核经 nonebot-plugin-anywhere-llm 调用大模型完成，并按插件配置做结果
-缓存（相同文本与场景不重复请求）与并发限流。审核不携带任何对话上下文
-（关闭该插件的历史、时间与天气注入），同一文本无论何时送审都得到同一
-份提示词，结果可缓存、可复现。
+审核经 client.py 直连 OpenAI 兼容接口完成，并按插件配置做结果缓存与并发
+限流：文本按正文（含场景）缓存，图片按原始字节摘要（含场景）缓存，两者
+共用同一份缓存容量与有效期。审核不携带任何对话上下文，同一内容无论何时
+送审都得到同一份提示词（温度固定为 0），结果可缓存、可复现。
+
+文本与图片共用同一个连接池与信号量，避免图片请求把并发额度全部占满；
+图片超时单独配置（MODERATION_IMAGE_TIMEOUT），因为编码与上传更慢。
 """
 
 import asyncio
 import hashlib
 import time
+from base64 import b64encode
 from dataclasses import dataclass
 
-from nonebot import logger, require
-
-require("nonebot_plugin_anywhere_llm")
-
-from nonebot_plugin_anywhere_llm import LLMService
+from nonebot import logger
 
 from src.plugins._shared.services import (
     ModerationResult,
     ModerationUnavailableError,
-    TextModerationService,
 )
-from src.plugins.moderation.config import MAX_OUTPUT_TOKENS, SETTINGS, Settings
+from src.plugins.moderation.client import ChatClient
+from src.plugins.moderation.config import SETTINGS, Settings
 from src.plugins.moderation.parsing import parse_result
-from src.plugins.moderation.prompt import SYSTEM_PROMPT, build_user_content
+from src.plugins.moderation.prompt import (
+    IMAGE_CATEGORIES,
+    build_image_content,
+    build_user_content,
+)
 
 PREVIEW_LENGTH = 60
 """拦截日志中保留的文本长度（超出部分截断）。"""
+
+_IMAGE_SIGNATURES: tuple[tuple[bytes, str], ...] = (
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+    (b"BM", "image/bmp"),
+)
+"""按文件头识别的图片格式与前缀（WebP 结构特殊，单独判断）。"""
+
+_SUPPORTED_FORMATS = "PNG、JPEG、GIF、WebP、BMP"
+"""支持送审的图片格式（用于异常文案）。"""
 
 
 @dataclass(frozen=True)
@@ -36,25 +52,6 @@ class _CacheEntry:
 
     expires_at: float
     result: ModerationResult
-
-
-def _build_llm(settings: Settings) -> LLMService:
-    """构造只用于审核的 LLMService 实例。
-
-    nonebot-plugin-anywhere-llm 的接口地址与密钥来自其自身的
-    OPENAI_BASE_URL、OPENAI_API_KEY 配置，这里只覆盖与审核相关的部分：
-    关闭历史（审核不需要上下文，也不会写库）、关闭时间与天气注入，并把
-    系统提示词换成审核标准。当前版本的 provider 不透传 temperature，
-    因此审核的稳定性只靠提示词约束，不依赖采样参数。
-    """
-    llm = LLMService()
-    llm.config.messages.history.max_length = 0
-    llm.config.messages.injections.time = 0
-    llm.config.messages.injections.weather = 0
-    llm.config.messages.system_prompt.template = SYSTEM_PROMPT
-    llm.config.params.model = settings.model
-    llm.config.params.max_tokens = MAX_OUTPUT_TOKENS
-    return llm
 
 
 def _prepare(text: str, max_chars: int) -> str:
@@ -74,14 +71,43 @@ def _preview(content: str) -> str:
     return content[:PREVIEW_LENGTH].replace("\n", " ") + "…"
 
 
-class _TextModerationService(TextModerationService):
-    """纯文本内容审核服务的实现。"""
+def _detect_mime(image: bytes) -> str | None:
+    """按文件头识别图片格式，无法识别时返回 None。"""
+    for signature, mime in _IMAGE_SIGNATURES:
+        if image.startswith(signature):
+            return mime
+    if image[:4] == b"RIFF" and image[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _data_url(image: bytes, mime: str) -> str:
+    """把图片编码为 OpenAI 兼容接口接受的内联 data URL。"""
+    return f"data:{mime};base64,{b64encode(image).decode('ascii')}"
+
+
+def _image_cache_key(image: bytes, scene: str) -> str:
+    """按场景与图片摘要生成缓存键（不把整张图片放进键里）。"""
+    return _cache_key(hashlib.sha256(image).hexdigest(), f"image\x00{scene}")
+
+
+class _ModerationService:
+    """内容审核服务的实现：同时满足文本与图片两份契约。"""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
-        self._llm = _build_llm(settings)
+        self._client = ChatClient(settings)
         self._semaphore = asyncio.Semaphore(settings.concurrency)
         self._cache: dict[str, _CacheEntry] = {}
+
+    @property
+    def available(self) -> bool:
+        """模型接口是否已配置（未配置时每次审核都会报不可用）。"""
+        return self._client.configured
+
+    async def close(self) -> None:
+        """关闭模型接口连接池（进程退出时调用）。"""
+        await self._client.close()
 
     async def check_text(self, text: str, *, scene: str = "") -> ModerationResult:
         """审核一段纯文本，返回是否放行（空文本直接放行，不请求模型）。"""
@@ -96,9 +122,46 @@ class _TextModerationService(TextModerationService):
         self._cache_put(key, result)
         return result
 
+    async def check_image(self, image: bytes, *, scene: str = "") -> ModerationResult:
+        """审核一张图片，返回是否放行（空数据直接放行，不请求模型）。
+
+        异常:
+            ModerationUnavailableError: 格式不受支持、超出大小上限，或模型
+                接口不可用。
+        """
+        if not image:
+            return ModerationResult(allowed=True)
+        mime = _detect_mime(image)
+        if mime is None:
+            message = f"图片内容审核只支持 {_SUPPORTED_FORMATS} 格式"
+            raise ModerationUnavailableError(message)
+        limit = self._settings.image_max_bytes
+        if len(image) > limit:
+            message = (
+                f"图片内容审核超出大小上限（{len(image)} 字节 > {limit} 字节，"
+                "MODERATION_IMAGE_MAX_BYTES 可调）"
+            )
+            raise ModerationUnavailableError(message)
+        key = _image_cache_key(image, scene)
+        cached = self._cache_get(key)
+        if cached is not None:
+            return cached
+        result = await self._audit_image(image, mime, scene)
+        self._cache_put(key, result)
+        return result
+
     async def _audit(self, content: str, scene: str) -> ModerationResult:
-        """请求模型并解析结果，拦截时记录日志。"""
-        raw = await self._ask(build_user_content(content, scene))
+        """请求模型并解析文本审核结果，拦截时记录日志。"""
+        timeout = self._settings.timeout
+        raw = await self._ask(
+            build_user_content(content, scene),
+            model=self._settings.model,
+            timeout_seconds=timeout,
+            timeout_hint=(
+                f"内容审核超时（{timeout} 秒，含排队等待；"
+                "MODERATION_TIMEOUT 或 MODERATION_CONCURRENCY 可调）"
+            ),
+        )
         result = parse_result(raw)
         if not result.allowed:
             logger.info(
@@ -107,31 +170,58 @@ class _TextModerationService(TextModerationService):
             )
         return result
 
-    async def _ask(self, user_content: str) -> str:
+    async def _audit_image(
+        self, image: bytes, mime: str, scene: str
+    ) -> ModerationResult:
+        """请求模型并解析图片审核结果，拦截时记录日志。"""
+        timeout = self._settings.image_timeout
+        raw = await self._ask(
+            build_image_content(_data_url(image, mime), scene),
+            model=self._settings.image_model,
+            timeout_seconds=timeout,
+            timeout_hint=(
+                f"图片内容审核超时（{timeout} 秒，含排队等待；"
+                "MODERATION_IMAGE_TIMEOUT 或 MODERATION_CONCURRENCY 可调）"
+            ),
+        )
+        result = parse_result(raw, categories=IMAGE_CATEGORIES)
+        if not result.allowed:
+            scene_text = f"，场景：{scene}" if scene else ""
+            logger.info(
+                f"图片内容审核拦截（类别：{'、'.join(result.categories) or '未给出'}，"
+                f"理由：{result.reason or '未给出'}）：{mime}，{len(image)} 字节"
+                f"{scene_text}"
+            )
+        return result
+
+    async def _ask(
+        self,
+        user_content: str | list[dict[str, object]],
+        *,
+        model: str,
+        timeout_seconds: int,
+        timeout_hint: str,
+    ) -> str:
         """请求模型返回原始输出。
+
+        参数:
+            user_content: 文本字符串或图片的多模态片段列表。
+            model: 本次请求使用的模型名。
+            timeout_seconds: 单次请求的超时秒数（含排队等待）。
+            timeout_hint: 超时时抛出的异常文案。
 
         异常:
             ModerationUnavailableError: 超时、接口异常或返回为空。
         """
-        timeout = self._settings.timeout
         try:
             async with self._semaphore:
                 raw = await asyncio.wait_for(
-                    self._llm.generate(user_content), timeout=timeout
+                    self._client.complete(user_content, model=model),
+                    timeout=timeout_seconds,
                 )
         except TimeoutError as exc:
-            message = (
-                f"内容审核超时（{timeout} 秒，含排队等待；"
-                f"MODERATION_TIMEOUT 或 MODERATION_CONCURRENCY 可调）"
-            )
-            raise ModerationUnavailableError(message) from exc
-        except TypeError as exc:
-            # 该插件的 provider 在接口异常时抛出字符串而非异常对象，最终
-            # 表现为 TypeError；同时兼容内部实现变化带来的类型错误
-            logger.debug(f"内容审核接口调用异常：{exc!r}")
-            message = "内容审核接口调用失败（模型服务异常或未配置密钥）"
-            raise ModerationUnavailableError(message) from exc
-        if not isinstance(raw, str) or not raw.strip():
+            raise ModerationUnavailableError(timeout_hint) from exc
+        if not raw.strip():
             message = "内容审核接口返回为空"
             raise ModerationUnavailableError(message)
         return raw
@@ -159,5 +249,5 @@ class _TextModerationService(TextModerationService):
         self._cache[key] = _CacheEntry(expires_at=expires_at, result=result)
 
 
-moderation_service = _TextModerationService(SETTINGS)
-"""审核服务实例：插件加载时注册到跨插件服务注册中心。"""
+moderation_service = _ModerationService(SETTINGS)
+"""审核服务实例：插件加载时以文本、图片两份契约分别注册到注册中心。"""
