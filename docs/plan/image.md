@@ -28,12 +28,15 @@
 | D13 | 生产环境如何调整 credits | 新增 `scripts/data/edit credits` 子命令（get/list/add/set/del），遵守“生产数据只能经数据编辑 CLI 修改”的项目约定 |
 | D14 | 是否新增常驻测试 | 不新增 `tests/` 常驻用例；按开发规范写一次性临时验证脚本，验证后连同临时数据删除 |
 | D15 | 插件依赖方向 | image 只 require moderation；image 不 require item/duel/sign；sign 不 require duel/item/image，全部惰性 `get_service`；996 补签卡在 item 内 `require("src.plugins.sign")` + `require_service(SignMakeUpService)` 形成硬依赖 |
+| D16 | 测试群与 credits 增加指令 | `ITEM_TEST_GROUPS` 改为共享 `TEST_GROUPS`（`_shared/config/test_groups.py`）；新增隐藏 `/image.credits.add`，仅 SUPERUSER 在测试群可用，条件不符/参数非法静默失败，不写入 README/help_manual |
 
 ## 3. 总体架构
 
 ```
 src/plugins/
 ├── _shared/
+│   ├── config/
+│   │   └── test_groups.py         # 新增：共享 TEST_GROUPS（测试群群号）
 │   ├── onebot/
 │   │   ├── messaging.py           # 修改：新增 send_group_image
 │   │   └── __init__.py            # 修改：导出 send_group_image
@@ -196,7 +199,7 @@ CREATE TABLE gbp_image_credit (
 | 内存繁忙 | `当前图片处理繁忙（服务器内存紧张），请稍后再试，本次未消耗 credits。` |
 | 未知处理失败 | `图片处理失败，本次未消耗 credits，请稍后再试。` |
 
-成功时不附加文字，只发送“引用 + 图片”一条消息（与设计文档“直接发送图片”一致）。
+成功时发送“引用 + 图片”，并在同一消息中附带“本次消耗 N credits，当前剩余 M credits。”（读取余额失败时只提示消耗）；与设计文档“直接发送图片”相比仅多一行消耗提示。
 
 ### 6.4 `/image.credits` 文案
 
@@ -204,6 +207,10 @@ CREATE TABLE gbp_image_credit (
 你当前拥有 <credits> credits（1 credit = 100 KB）。
 发送 /image.symmetry 引用图片进行对称编辑；每日签到可获得 credits。
 ```
+
+### 6.5 隐藏测试指令 `/image.credits.add`
+
+仅 SUPERUSER 在共享配置 `TEST_GROUPS` 中可用；参数为一个正整数，增加自己的 credits。条件不符（非超级用户/非测试群）或参数非法时静默返回、不发送任何消息；成功回复“已增加 N credits，当前 M credits。”。不写入 README/help_manual，也不出现在插件元数据 usage 中。
 
 ## 7. 图片处理
 
@@ -290,13 +297,14 @@ CREATE TABLE gbp_image_credit (
    1. 解析引用消息、下载第一张图片；
    2. `asyncio.to_thread` 解码/转正/动图拒绝/透明判断/像素上限处理；
    3. `asyncio.to_thread` 对称合成 + 预算压缩，得到最终字节；
-   4. `ImageModerationService.check_image(data, scene="图片对称")`；
+   4. 编码完成后立即释放下载原图、解码图与对称画布（只保留最终字节），再进入审核；
+   5. `ImageModerationService.check_image(data, scene="图片对称")`；
       - `ModerationUnavailableError` → 返回“审核不可用”文案（不扣费）；
-   5. 计算 `cost`；`spend_credits(group, user, cost)` 原子扣费；
+   6. 计算 `cost`；`spend_credits(group, user, cost)` 原子扣费；
       - 扣费失败（并发扣减导致余额不足）→ 返回“credits 不足，本次未发送图片”（不扣费、不发送）；
-   6. 审核通过 → 返回图片结果；审核拦截 → 返回带类别/理由/消耗的文案。
+   7. 审核通过 → 返回图片结果；审核拦截 → 返回带类别/理由/消耗的文案。
 5. 发送（仍在用户锁与内存槽内）：
-   - 图片结果：`send_group_image(bot, group_id, data, reply_to=event.message_id)`；发送失败且已扣费时，调用 `add_credits` 退回本次消耗并记 warning；
+   - 图片结果：`send_group_image(bot, group_id, data, reply_to=event.message_id, caption="本次消耗 ...")`；caption 由 `outcome.cost` 与扣费后的余额拼接（余额读取失败时只提示消耗）；发送失败且已扣费时，调用 `add_credits` 退回本次消耗并记 warning；
    - 文案结果：`send_group_text(..., reply_to=event.message_id)`；审核拦截文案发送失败不退回（审核已完成，按设计正常消耗）。
 6. 记录日志：群号、成员、参数、输入/输出尺寸与字节数、消耗、耗时、审核结果、并发槽位；不记录图片内容。
 
@@ -350,6 +358,8 @@ CREATE TABLE gbp_image_credit (
 
 固定常量（不开放配置）：1 credit = 102 400 字节；预算上限 100；方向/占比语法；审核场景 `"图片对称"`；内存检查周期 1 秒。
 
+共享配置 `TEST_GROUPS`（`_shared/config/test_groups.py`）：测试群群号列表，`/item.get` 与 `/image.credits.add` 仅对其中超级用户生效；原 `ITEM_TEST_GROUPS` 已移除。
+
 签到 credits 数量由 sign 的 SIGN_CREDITS 配置（默认 10）；签到文案已内置代码，不再经 env 配置。
 
 `pyproject.toml` 新增依赖 `pillow>=12.0.0`（Python 3.12/3.14 均有 wheel）；部署文档的 pip 清单同步加入 Pillow。
@@ -382,9 +392,9 @@ gbpedit credits del  -g <群号> -u <QQ号>          # 删除记录
 
 | 文件 | 更新内容 |
 | --- | --- |
-| `README.md` | 首段说明加入“图片编辑类指令仅群聊可用”；指令表新增 `/image.symmetry`、`/image.credits`；新增“图片编辑”章节（credits 规则、对称用法与输出范围、审核与扣费边界） |
+| `README.md` | 首段说明加入“图片编辑类指令仅群聊可用”；指令表新增 `/image.symmetry`、`/image.credits`；新增“图片编辑”章节（credits 规则、对称用法与输出范围、审核与扣费边界）。隐藏 `/image.credits.add` 不写入 |
 | `src/plugins/help_manual.txt` | 与 README 同步的纯文本镜像（指令表 +【图片编辑】章节） |
-| `.env.dev` / `.env.prod` | 新增 `IMAGE_*` 配置；删除 `SIGN_TEXT_*`，新增 `SIGN_CREDITS`；移除 `IMAGE_SIGN_CREDITS`（两文件保持同步） |
+| `.env.dev` / `.env.prod` | 新增 `IMAGE_*` 配置；删除 `SIGN_TEXT_*`，新增 `SIGN_CREDITS`；移除 `IMAGE_SIGN_CREDITS`；`ITEM_TEST_GROUPS` 改为共享 `TEST_GROUPS`（两文件保持同步） |
 | `docs/Help/deployment.md` | §6 pip 清单加入 `pillow>=12.0.0`；§10.8 数据表清单加入 `credits`（`gbp_image_credit`）；升级流程补充新迁移提示 |
 | `docs/Help/operations.md` | 数据编辑工具支持表加入 `gbp_image_credit`；`gbpedit verify` 的“四张表”改为“五张表”；示例加入 `gbpedit credits ...` |
 | `docs/design/image.md` | 不修改（按项目约定设计草案不随实现同步） |
@@ -403,13 +413,14 @@ gbpedit credits del  -g <群号> -u <QQ号>          # 删除记录
 7. **命令流程**：用 Adapter 替身与假事件验证——
    - 未引用/引用无图片/多图取第一张；
    - 余额不足、预算超余额、预算超上限；
-   - 审核通过发送图片并扣费；审核拦截扣费并发送类别/理由；审核不可用不扣费；
+   - 审核通过发送图片+消耗提示并扣费；审核拦截扣费并发送类别/理由；审核不可用不扣费；
    - 下载失败/格式损坏/压缩失败不扣费；
    - 图片发送失败时退回已扣 credits；
    - 同一用户并发命令不超扣、不重复发送。
 8. **签到集成**：先仅加载 orm / sign，验证无依赖时文案为“签到成功！”；再依次加载 duel、item，验证分数/道具片段逐项出现；最后加载 moderation / image，验证 credits+<SIGN_CREDITS> 与余额；另在独立进程中仅加载 orm / duel / item，验证 996 补签卡通过 require("src.plugins.sign") 形成硬依赖。
 9. **迁移与 CLI**：临时库 `upgrade head` 后 `current` 为新 head、`check` 无差异；`credits get/list/add/set/del` 冒烟；负余额被拒绝。
-10. **静态检查**：`ruff check`、`ruff format --check`、`pyright`（仅报告本次新增/修改文件的新错误，既有基线噪音不处理）。
+10. **共享测试群与隐藏指令**：`TEST_GROUPS` 解析为共享集合，item 配置复用同一集合；`/image.credits.add` 非超级用户/非测试群/非法参数静默且不改余额，测试群超级用户成功增加并回复；`/item.get` 使用共享集合。
+11. **静态检查**：`ruff check`、`ruff format --check`、`pyright`（仅报告本次新增/修改文件的新错误，既有基线噪音不处理）。
 
 ## 14. 边界与风险
 
@@ -433,9 +444,11 @@ gbpedit credits del  -g <群号> -u <QQ号>          # 删除记录
 | 系统可用内存读取失败 | 非 Linux 或 `/proc/meminfo` 不可读时回退为固定上限 `IMAGE_MAX_CONCURRENCY`；生产 Linux 正常读取 `MemAvailable` |
 | 内存紧张 | 动态上限降到 0 时等待最多 `IMAGE_MEMORY_WAIT_TIMEOUT` 秒，仍不足则回复“内存繁忙”、不扣费 |
 | 图片处理内存峰值 | 单任务按 384 MB 保守估算；若实际峰值逼近预留线，调高 `IMAGE_MEMORY_PER_TASK_MB` 或调低 `IMAGE_MAX_CONCURRENCY` |
+| 图片处理后 RSS 回落慢 | Pillow/C 缓冲区释放后可能留在 Python/glibc 线程 arena，RSS 不会立即下降；编码后已提前释放大对象，若仍高可调低像素上限/并发或为服务设置 `GLIBC_TUNABLES`（arena_max/mmap_threshold/trim_threshold） |
 | 签到 credits 发放失败或 image 未加载 | 只记 error/跳过，签到记录/分数/道具不受影响，省略 credits 片段 |
 | image 插件加载失败/未加载 | sign 不 require image，签到照常但不发放 credits；/image.* 指令不可用；Pillow 缺失时按部署依赖处理 |
 | 996 补签卡硬依赖 sign | item 的 make_up_sign_in.py 导入期 require("src.plugins.sign") + require_service(SignMakeUpService)，签到插件缺失时该道具模块加载失败 |
+| 隐藏 /image.credits.add | 非超级用户、非测试群或参数非法时静默返回，不发送消息、不改余额；仅测试群超级用户成功增加并回复 |
 | 生产旧库未迁移 | `ALEMBIC_STARTUP_CHECK=true` 会拒绝启动；部署流程必须先 `upgrade head` |
 
 ## 15. 实施顺序
@@ -445,7 +458,7 @@ gbpedit credits del  -g <群号> -u <QQ号>          # 删除记录
 3. 新增 `image/storage/models.py`、`credits.py`；生成并检查 `migrations/versions/<rev>_add_image_credits.py`；临时库 `upgrade head` 验证。
 4. 新增 `image/config.py`、`texts.py`、`processing/*`、`runtime.py`（自适应内存限流）、`pipeline.py`、`services.py`、`commands.py`、`__init__.py`。
 5. 修改 `sign.py`（对 duel/item/image 全部惰性 `get_service`、`_try_sign`/`SignResult`、字符串拼接文案、SIGN_CREDITS、日志）与 `_shared/services/sign.py` 的 `MakeUpResult`；`make_up_sign_in.py` 改为对 sign 硬依赖（require src.plugins.sign + require_service）与拼接文案。
-6. 新增 `scripts/data/edit/_image_credits.py` 并注册到 CLI。
+6. 新增 `scripts/data/edit/_image_credits.py` 并注册到 CLI；新增共享 `TEST_GROUPS`（`_shared/config/test_groups.py`），item 改用共享配置，image 新增隐藏 `/image.credits.add`。
 7. 更新 README、`help_manual.txt`、`.env.dev`/`.env.prod`、`docs/Help/deployment.md`、`docs/Help/operations.md`。
 8. 编写并运行 `tests/_tmp/image_probe.py`；修复问题后删除脚本与临时数据。
 9. `ruff check`、`ruff format --check`、`pyright` 通过；报告改动清单、迁移与生产部署步骤，等待你执行生产升级。

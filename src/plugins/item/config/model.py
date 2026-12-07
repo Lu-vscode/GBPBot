@@ -44,10 +44,6 @@ class Config(BaseModel):
     item_craft_up2: Any = None
     """合成获得高两级品质道具的概率，默认 0.01。"""
 
-    item_test_groups: Any = None
-    """测试群群号列表（JSON 数组）：仅这些群中的超级用户可使用 /item.get
-    获取测试道具，缺失或为空时功能禁用。"""
-
     item_list_forward_threshold: Any = None
     """道具清单改用合并转发的种类数阈值（正整数），默认 10。"""
 

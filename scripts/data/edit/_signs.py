@@ -5,8 +5,9 @@
 记录只由插件的签到流程追加（同日重复签到由唯一约束拒绝），补录或删除
 应通过插件流程或直接连库完成，避免破坏"当天唯一"的约束语义。
 
-除只读命令外，本模块还导出 select_members（按签到记录筛选成员），供
-inventory 的批量发放（give-batch）确定发放范围——成员来源只有签到表。
+除只读命令外，本模块还导出 select_members（按签到记录筛选成员）以及
+筛选参数的定义与校验（add_filter_args / filter_from_args），供 inventory
+的 give-batch 与 credits 的 add-batch 确定成员范围——成员来源只有签到表。
 """
 
 import argparse
@@ -99,6 +100,24 @@ def normalize_date(text: str, label: str) -> str:
     return value
 
 
+def filter_from_args(args: argparse.Namespace) -> MemberFilter:
+    """从命令行参数（由 add_filter_args 注册）校验并整理筛选条件。"""
+    min_days, max_days = args.min_days, args.max_days
+    for value, label in ((min_days, "签到天数下限"), (max_days, "签到天数上限")):
+        if value is not None and value < 0:
+            message = f"{label}不能小于 0：{value}"
+            raise _pipeline.SafetyError(message)
+    if min_days is not None and max_days is not None and min_days > max_days:
+        message = f"签到天数下限（{min_days}）不能大于上限（{max_days}）。"
+        raise _pipeline.SafetyError(message)
+    since = None if args.since is None else normalize_date(args.since, "起始日期")
+    until = None if args.until is None else normalize_date(args.until, "截止日期")
+    if since is not None and until is not None and since > until:
+        message = f"起始日期（{since}）不能晚于截止日期（{until}）。"
+        raise _pipeline.SafetyError(message)
+    return MemberFilter(min_days=min_days, max_days=max_days, since=since, until=until)
+
+
 def select_members(
     conn: sqlite3.Connection,
     group_id: int,
@@ -154,6 +173,26 @@ def run_list(ctx: _pipeline.Context, args: argparse.Namespace) -> int:
     for row in rows:
         print(f"  {row['user_id']}：签到 {int(row['days'])} 天，最近 {row['last']}")
     return 0
+
+
+def add_filter_args(parser: argparse.ArgumentParser) -> None:
+    """为批量命令添加签到筛选参数（未指定表示不限制）。"""
+    parser.add_argument(
+        "--min-days", type=int, metavar="天数", help="只处理签到天数不少于该值的成员"
+    )
+    parser.add_argument(
+        "--max-days", type=int, metavar="天数", help="只处理签到天数不多于该值的成员"
+    )
+    parser.add_argument(
+        "--since",
+        metavar="日期",
+        help="只统计该日期（YYYY-MM-DD）起的签到（含当天）",
+    )
+    parser.add_argument(
+        "--until",
+        metavar="日期",
+        help="只统计截至该日期（YYYY-MM-DD）的签到（含当天）",
+    )
 
 
 def register(subparsers: Any) -> None:

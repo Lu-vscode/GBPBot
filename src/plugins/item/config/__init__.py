@@ -6,12 +6,12 @@
 包内其它模块统一从本包导入配置，不直接依赖具体子模块。
 """
 
+from src.plugins._shared.config import TEST_GROUPS
 from src.plugins.item.config.model import Config, plugin_config
 from src.plugins.item.config.resolve import (
     CRAFT_ODDS,
     DRAW_WEIGHTS,
     LIST_FORWARD_THRESHOLD,
-    TEST_GROUPS,
 )
 
 __all__ = [

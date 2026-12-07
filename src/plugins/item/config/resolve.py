@@ -114,30 +114,6 @@ def _resolve_craft_odds() -> tuple[float, float, float]:
     return down, up, up2
 
 
-def _as_group_id(value: Any) -> int | None:
-    """把配置项转换为群号，无效时返回 None。"""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
-    return None
-
-
-def _resolve_test_groups() -> frozenset[int]:
-    """解析测试群群号列表（JSON 数组），无效时视为空（功能禁用）。"""
-    value = plugin_config.item_test_groups
-    if value is None:
-        return frozenset()
-    if not isinstance(value, list):
-        logger.warning("道具配置 ITEM_TEST_GROUPS 格式无效（应为群号列表），已视为空")
-        return frozenset()
-    return frozenset(
-        group_id for item in value if (group_id := _as_group_id(item)) is not None
-    )
-
-
 def _resolve_list_forward_threshold() -> int:
     """解析道具清单改用合并转发的种类数阈值（正整数）。
 
@@ -167,9 +143,6 @@ DRAW_WEIGHTS: dict[Quality, float] = _resolve_draw_weights()
 
 # 合成概率（低一级、高一级、高两级，经 core/craft.py 注入合成逻辑）
 CRAFT_ODDS: tuple[float, float, float] = _resolve_craft_odds()
-
-# 测试群群号：仅这些群中的超级用户可使用 /item.get 获取测试道具
-TEST_GROUPS: frozenset[int] = _resolve_test_groups()
 
 # 道具清单改用合并转发的种类数阈值（默认 10）
 LIST_FORWARD_THRESHOLD: int = _resolve_list_forward_threshold()

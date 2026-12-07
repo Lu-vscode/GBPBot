@@ -10,6 +10,8 @@
   并合并现有名单。
 - `NICKNAME_MAX_LENGTH`（nickname.py）：bot 消息中群昵称的最大显示长度
   （字符数），决斗与道具插件共用，避免两侧截断规则不一致。
+- `TEST_GROUPS`（test_groups.py）：测试群群号列表，道具 `/item.get`、
+  图片编辑 `/image.credits.add` 等测试指令仅对测试群中的超级用户生效。
 
 字段声明见 model.py，配置值的通用转换见 parse.py。
 """
@@ -18,9 +20,11 @@ from src.plugins._shared.config.bot_list import get_bot_list, normalize_bot_list
 from src.plugins._shared.config.model import Config
 from src.plugins._shared.config.nickname import NICKNAME_MAX_LENGTH
 from src.plugins._shared.config.nickname_guard import get_nickname_guard_disabled_groups
+from src.plugins._shared.config.test_groups import TEST_GROUPS
 
 __all__ = [
     "NICKNAME_MAX_LENGTH",
+    "TEST_GROUPS",
     "Config",
     "get_bot_list",
     "get_nickname_guard_disabled_groups",

@@ -11,10 +11,11 @@ from nonebot import get_plugin_config, logger
 from pydantic import BaseModel
 
 DEFAULT_BUDGET = 10
-"""credits 预算默认值。"""
+"""credits 预算默认值（含基础费用）。"""
 
 MAX_BUDGET = 100
-"""credits 预算上限（同时约等于 moderation 默认 10 MiB 的图片上限）。"""
+"""credits 预算上限（含 6 credits 基础费用；剩余的 94 credits 对应图片大小，
+约 9.2 MiB，仍在 moderation 默认 10 MiB 上限内）。"""
 
 DEFAULT_MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 """单张图片下载字节上限默认值（20 MiB）。"""
@@ -49,6 +50,13 @@ DEFAULT_MEMORY_WAIT_TIMEOUT = 15
 CREDIT_BYTES = 100 * 1024
 """1 credit 对应的字节数（100 KiB）。"""
 
+CREDIT_SURCHARGE = 6
+"""每次图片编辑在按图片大小计费之外另收的 credits（基础费用）。"""
+
+MIN_CREDITS_COST = CREDIT_SURCHARGE + 1
+"""一次图片编辑的最低 credits 消耗（最小图片的 1 credit + 基础费用），
+同时也是 credits 预算的下限。"""
+
 MEMORY_CHECK_INTERVAL = 1.0
 """等待内存槽时重新读取系统可用内存的间隔（秒）。"""
 
@@ -63,7 +71,7 @@ class Config(BaseModel):
     """图片编辑插件配置。"""
 
     image_default_budget: Any = None
-    """未指定预算时的默认值（1~100），默认 10。"""
+    """未指定预算时的默认值（7~100，预算包含 6 credits 基础费用），默认 10。"""
 
     image_max_download_bytes: Any = None
     """单张图片下载字节上限（正整数），默认 20 MiB。"""
@@ -151,7 +159,7 @@ def _positive_int_or_default(name: str, value: Any, default: int) -> int:
 
 
 def _budget_or_default(value: Any) -> int:
-    """解析默认预算：必须是 1~100 的整数，无效时告警并用 10。"""
+    """解析默认预算：必须是 7~100 的整数，无效时告警并用 10。"""
     if value is None:
         return DEFAULT_BUDGET
     text = str(value).strip()
@@ -161,11 +169,12 @@ def _budget_or_default(value: Any) -> int:
         number = int(text)
     except ValueError:
         number = 0
-    if 1 <= number <= MAX_BUDGET:
+    if MIN_CREDITS_COST <= number <= MAX_BUDGET:
         return number
     logger.warning(
         f"图片编辑配置 IMAGE_DEFAULT_BUDGET={value!r} 无效"
-        f"（需为 1~{MAX_BUDGET} 的整数），已使用默认值 {DEFAULT_BUDGET}"
+        f"（需为 {MIN_CREDITS_COST}~{MAX_BUDGET} 的整数），"
+        f"已使用默认值 {DEFAULT_BUDGET}"
     )
     return DEFAULT_BUDGET
 

@@ -2,7 +2,7 @@
 
 群成员通过签到获得随机道具，可查看（/item.list、/item.detail）、合成
 （/item.craft）、交换（/item.exchange 系列）与使用（/item.use）道具；
-测试群（ITEM_TEST_GROUPS）中的超级用户可通过 /item.get 获取测试道具；
+测试群（共享配置 TEST_GROUPS）中的超级用户可通过 /item.get 获取测试道具；
 道具与状态按群隔离并保存在数据库。
 
 本插件经跨插件服务注册中心（见 _shared/services/）对外提供道具发放

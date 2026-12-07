@@ -222,38 +222,13 @@ def _owned_counts(
     return {int(row["user_id"]): int(row["count"]) for row in rows}
 
 
-def _batch_filters(args: argparse.Namespace) -> _signs.MemberFilter:
-    """校验并整理批量发放的签到筛选参数。"""
-    _check_optional_int(args.min_days, "签到天数下限", 0)
-    _check_optional_int(args.max_days, "签到天数上限", 0)
-    if (
-        args.min_days is not None
-        and args.max_days is not None
-        and args.min_days > args.max_days
-    ):
-        message = f"签到天数下限（{args.min_days}）不能大于上限（{args.max_days}）。"
-        raise _pipeline.SafetyError(message)
-    since = (
-        None if args.since is None else _signs.normalize_date(args.since, "起始日期")
-    )
-    until = (
-        None if args.until is None else _signs.normalize_date(args.until, "截止日期")
-    )
-    if since is not None and until is not None and since > until:
-        message = f"起始日期（{since}）不能晚于截止日期（{until}）。"
-        raise _pipeline.SafetyError(message)
-    return _signs.MemberFilter(
-        min_days=args.min_days, max_days=args.max_days, since=since, until=until
-    )
-
-
 def run_give_batch(ctx: _pipeline.Context, args: argparse.Namespace) -> int:
     """给群内有签到记录的成员批量发放道具（可额外筛选成员）。"""
     group_id = _as_int(args.group, "群号")
     item_id = normalize_item_id(args.item)
     _check_count(args.count)
     _check_optional_int(args.max_owned, "已持有上限", 0)
-    filters = _batch_filters(args)
+    filters = _signs.filter_from_args(args)
     excluded = {_as_int(text, "排除的 QQ 号") for text in args.exclude}
 
     conn = _pipeline.connect_db(ctx, [TABLE, _signs.TABLE])
@@ -460,27 +435,12 @@ def register(subparsers: Any) -> None:
         help="每人发放数量（默认 1）",
     )
     batch_parser.add_argument(
-        "--min-days", type=int, metavar="天数", help="只发给签到天数不少于该值的成员"
-    )
-    batch_parser.add_argument(
-        "--max-days", type=int, metavar="天数", help="只发给签到天数不多于该值的成员"
-    )
-    batch_parser.add_argument(
-        "--since",
-        metavar="日期",
-        help="只统计该日期（YYYY-MM-DD）起的签到（含当天）",
-    )
-    batch_parser.add_argument(
-        "--until",
-        metavar="日期",
-        help="只统计截至该日期（YYYY-MM-DD）的签到（含当天）",
-    )
-    batch_parser.add_argument(
         "--max-owned",
         type=int,
         metavar="数量",
         help="跳过已持有该道具不少于该数量的成员",
     )
+    _signs.add_filter_args(batch_parser)
     batch_parser.add_argument(
         "--exclude",
         action="append",

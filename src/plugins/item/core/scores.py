@@ -12,9 +12,11 @@ from nonebot.plugin import require
 from src.plugins._shared.services import DuelScoreService, require_service
 
 # 加载时依赖声明：道具效果可经决斗分数服务增减分数或查询低分榜第一名
-# （见 _shared/services/）。require 保证决斗插件先完成加载、分数服务已
-# 注册；服务缺失时插件加载失败并给出明确日志
-require("duel")
+# （见 _shared/services/）。使用完整模块名：单插件加载（未经 load_from_toml
+# 预先注册插件 ID）时也能解析，与 image 插件声明 moderation 的写法一致。
+# require 保证决斗插件先完成加载、分数服务已注册；服务缺失时插件加载失败
+# 并给出明确日志
+require("src.plugins.duel")
 _score_service = require_service(DuelScoreService)
 
 

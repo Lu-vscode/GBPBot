@@ -9,7 +9,7 @@
 发放哪些奖励，缺失的服务只跳过对应奖励，不影响签到本身；签到文案由
 代码按实际发放的奖励拼接，不再经环境变量配置。每次签到的基础决斗
 分数由 SIGN_SCORE 配置（默认 1），图片编辑 credits 由 SIGN_CREDITS
-配置（默认 10，图片编辑插件可用时生效）。
+配置（默认 30，图片编辑插件可用时生效）。
 
 与决斗、道具、图片编辑插件的交互通过跨插件服务实现（见
 _shared/services/）：签到时惰性 get_service 取用分数服务（基础分数与
@@ -109,7 +109,7 @@ class SignRecord(Model):
 _DEFAULT_SCORE_GAIN = 1
 
 # 每次签到发放的图片编辑 credits 默认值
-_DEFAULT_CREDITS_GAIN = 10
+_DEFAULT_CREDITS_GAIN = 30
 
 # 当天已签到时重复签到的提示文案（内置，不经 env 配置）
 _TEXT_DUPLICATE = "今天已经签到过了，明天再来吧。"
@@ -119,14 +119,14 @@ class Config(BaseModel):
     """签到插件配置。
 
     可在 `.env.{environment}` 文件中通过 `SIGN_*` 系列变量配置，
-    缺失或为空时使用默认行为（每次签到 1 分、10 credits；文案内置）。
+    缺失或为空时使用默认行为（每次签到 1 分、30 credits；文案内置）。
     """
 
     sign_score: int | None = None
     """每次签到获得的决斗分数（正整数），默认 1。"""
 
     sign_credits: int | None = None
-    """每次签到发放的图片编辑 credits（正整数），默认 10。"""
+    """每次签到发放的图片编辑 credits（正整数），默认 30。"""
 
     @field_validator("sign_score", "sign_credits", mode="before")
     @classmethod

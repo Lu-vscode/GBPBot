@@ -82,6 +82,12 @@ async def run_edit(
             quality=SETTINGS.jpeg_quality,
             budget=request.budget,
         )
+        # 审核与扣费只需要最终字节；尽早释放下载原图、解码图与对称画布，
+        # 避免大对象一直占内存到审核（最长 15 秒）结束。
+        original_width = prepared.original_width
+        original_height = prepared.original_height
+        source_size = len(source)
+        del processed, prepared, source
         result = await _moderation.check_image(encoded.data, scene=MODERATION_SCENE)
         cost = cost_of(encoded.data)
         spent = await spend_credits(event.group_id, event.user_id, cost)
@@ -122,7 +128,7 @@ async def run_edit(
 
     logger.info(
         f"图片编辑完成（群 {event.group_id} 成员 {event.user_id}）："
-        f"{prepared.original_width}x{prepared.original_height} / {len(source)} 字节"
+        f"{original_width}x{original_height} / {source_size} 字节"
         f" -> {encoded.width}x{encoded.height} / {len(encoded.data)} 字节，"
         f"格式 {encoded.image_format}，消耗 {cost} credits"
     )

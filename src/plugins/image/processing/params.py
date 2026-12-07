@@ -1,8 +1,9 @@
 """解析 `/image.symmetry` 的参数（纯函数）。
 
 语法：`[<credits预算>] [l|left [<占比>]] [r|right [<占比>]] [u|up [<占比>]]
-[d|down [<占比>]]`。预算只允许写在最前；方向顺序不限；l/r 互斥、u/d 互斥；
-未指定方向时等价于 `l 0.5`。解析失败抛 UsageError（异常文本可直接发送）。
+[d|down [<占比>]]`。预算只允许写在最前，包含 6 credits 基础费用，取值范围
+[7,100]；方向顺序不限；l/r 互斥、u/d 互斥；未指定方向时等价于 `l 0.5`。
+解析失败抛 UsageError（异常文本可直接发送）。
 """
 
 import math
@@ -10,7 +11,7 @@ import re
 from dataclasses import dataclass
 
 from src.plugins.image import texts
-from src.plugins.image.config import MAX_BUDGET
+from src.plugins.image.config import MAX_BUDGET, MIN_CREDITS_COST
 from src.plugins.image.errors import UsageError
 
 # 数字写法（预算与占比共用；拒绝 nan/inf 等非十进制写法）
@@ -34,7 +35,7 @@ class SymmetryRequest:
     """一次对称编辑的参数。"""
 
     budget: int
-    """credits 预算（1~100）。"""
+    """credits 预算（7~100，包含 6 credits 基础费用）。"""
 
     horizontal: str | None
     """横向源区域：left / right；未指定时为 None。"""
@@ -78,7 +79,7 @@ def _is_number(token: str) -> bool:
 
 
 def _parse_budget(token: str) -> int:
-    """解析 credits 预算：必须是 1~100 的整数。"""
+    """解析 credits 预算：必须是 7~100 的整数（含 6 credits 基础费用）。"""
     try:
         number = float(token)
     except ValueError as exc:
@@ -87,8 +88,8 @@ def _parse_budget(token: str) -> int:
         raise UsageError(texts.BUDGET_INVALID)
     if number > MAX_BUDGET:
         raise UsageError(texts.BUDGET_TOO_LARGE)
-    if number < 1:
-        raise UsageError(texts.BUDGET_INVALID)
+    if number < MIN_CREDITS_COST:
+        raise UsageError(texts.BUDGET_TOO_SMALL)
     return int(number)
 
 

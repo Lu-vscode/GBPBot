@@ -44,24 +44,26 @@ async def send_group_image(
     image: bytes,
     reply_to: int | None = None,
     *,
-    label: str = "图片",
+    caption: str = "",
 ) -> bool:
     """向群聊发送一张图片，返回是否发送成功。
 
     图片以 bytes 交给适配器编码为 base64 内联数据（NapCat 在 Docker 中时
-    无法读取宿主临时文件，因此不使用本地路径）。reply_to 非空时附带引用。
-    label 仅用于失败日志（如"图片编辑结果"）。
+    无法读取宿主临时文件，因此不使用本地路径）。reply_to 非空时附带引用；
+    caption 非空时作为图片后的文本段一并发送（如消耗提示）。
     """
     segments: list[MessageSegment] = []
     if reply_to is not None:
         segments.append(MessageSegment.reply(reply_to))
     segments.append(MessageSegment.image(image))
+    if caption:
+        segments.append(MessageSegment.text(caption))
     try:
         await bot.call_api(
             "send_group_msg", group_id=group_id, message=Message(segments)
         )
     except (ActionFailed, NetworkError) as exc:
-        logger.warning(f"发送{label}失败（群 {group_id}）：{exc}")
+        logger.warning(f"发送图片失败（群 {group_id}）：{exc}")
         return False
     return True
 

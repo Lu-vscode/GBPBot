@@ -4,6 +4,10 @@
 ImageCredit）：主键为 (群号, 成员 QQ 号)，credits 为非负整数。本模块
 直接读写数据库，不导入插件代码；插件侧表结构变更时必须同步维护表名、
 列名与 docstring。
+
+`add` 按成员逐个增减；`add-batch` 以群内有签到记录的成员为增减范围
+（成员由 _signs 的签到表筛出），支持签到天数、签到日期区间与排除名单
+等额外筛选条件，扣减时跳过 credits 不足的成员。
 """
 
 import argparse
@@ -11,10 +15,48 @@ import sqlite3
 from collections.abc import Callable
 from typing import Any
 
-from . import _pipeline
+from . import _pipeline, _signs
 
 TABLE = "gbp_image_credit"
 LABEL = "图片 credits 数据"
+
+# 批量增减预览时最多逐行展示的成员数（其余用汇总行收尾）
+_BATCH_PREVIEW_LIMIT = 50
+
+
+def _credits_map(conn: sqlite3.Connection, group_id: int) -> dict[int, int]:
+    """读取群内成员的 credits（没有记录的成员不在字典中）。"""
+    rows = conn.execute(
+        f"SELECT user_id, credits FROM {TABLE} WHERE group_id = ?", (group_id,)
+    ).fetchall()
+    return {int(row["user_id"]): int(row["credits"]) for row in rows}
+
+
+def _batch_targets(
+    rows: list[sqlite3.Row], current: dict[int, int], delta: int
+) -> tuple[list[tuple[int, int, int]], list[int]]:
+    """把候选成员换算为（成员, 现值, 目标值），返回（可执行目标, 跳过名单）。
+
+    扣减后结果为负的成员不参与本次修改（跳过并报告）。
+    """
+    targets: list[tuple[int, int, int]] = []
+    skipped: list[int] = []
+    for row in rows:
+        user_id = int(row["user_id"])
+        old = current.get(user_id, 0)
+        new = old + delta
+        if new < 0:
+            skipped.append(user_id)
+            continue
+        targets.append((user_id, old, new))
+    return targets, skipped
+
+
+def _skipped_text(skipped: list[int], amount: int) -> str:
+    """被跳过成员（扣减后为负）的说明行。"""
+    shown = "、".join(str(user_id) for user_id in skipped[:_BATCH_PREVIEW_LIMIT])
+    suffix = " 等" if len(skipped) > _BATCH_PREVIEW_LIMIT else ""
+    return f"其中 {len(skipped)} 名成员 credits 不足 {amount}，已跳过：{shown}{suffix}"
 
 
 def validate(conn: sqlite3.Connection) -> list[str]:
@@ -176,6 +218,67 @@ def run_add(ctx: _pipeline.Context, args: argparse.Namespace) -> int:
     return 0
 
 
+def run_add_batch(ctx: _pipeline.Context, args: argparse.Namespace) -> int:
+    """给群内有签到记录的成员批量增减 credits（可额外筛选成员）。"""
+    group_id = _as_int(args.group, "群号")
+    if args.delta == 0:
+        message = "增减量不能为 0（正数增加、负数扣减）。"
+        raise _pipeline.SafetyError(message)
+    filters = _signs.filter_from_args(args)
+    excluded = {_as_int(text, "排除的 QQ 号") for text in args.exclude}
+
+    conn = _pipeline.connect_db(ctx, [TABLE, _signs.TABLE])
+    try:
+        rows = _signs.select_members(conn, group_id, filters)
+        current = _credits_map(conn, group_id)
+        signed_total = len(_signs.select_members(conn, group_id))
+    finally:
+        conn.close()
+    if excluded:
+        rows = [row for row in rows if int(row["user_id"]) not in excluded]
+
+    if not rows:
+        if not signed_total:
+            print(f"群 {args.group} 没有签到记录，没有成员可增减。")
+        else:
+            print(
+                f"群 {args.group} 有 {signed_total} 名成员有签到记录，"
+                "但没有成员符合当前筛选条件。"
+            )
+        return 0
+
+    targets, skipped = _batch_targets(rows, current, args.delta)
+    if not targets:
+        print(
+            f"群 {args.group} 中符合筛选的 {len(rows)} 名成员 credits 都不足"
+            f" {abs(args.delta)}，没有成员可扣减。"
+        )
+        return 0
+
+    changes = [
+        f"群 {args.group} 中符合筛选的 {len(targets)} 名成员"
+        f"各增减 credits {args.delta:+d}"
+    ]
+    for user_id, old, new in targets[:_BATCH_PREVIEW_LIMIT]:
+        changes.append(f"成员 {user_id} credits：{old} -> {new}（{args.delta:+d}）")
+    if len(targets) > _BATCH_PREVIEW_LIMIT:
+        rest = len(targets) - _BATCH_PREVIEW_LIMIT
+        changes.append(f"……其余 {rest} 名成员同样各 {args.delta:+d}（略）")
+    if skipped:
+        changes.append(_skipped_text(skipped, abs(args.delta)))
+
+    def apply(conn: sqlite3.Connection) -> None:
+        conn.executemany(
+            f"INSERT INTO {TABLE} (group_id, user_id, credits) VALUES (?, ?, ?)"
+            " ON CONFLICT (group_id, user_id) DO UPDATE SET"
+            " credits = excluded.credits",
+            [(group_id, user_id, new) for user_id, _, new in targets],
+        )
+
+    _execute(ctx, changes, apply)
+    return 0
+
+
 def run_set(ctx: _pipeline.Context, args: argparse.Namespace) -> int:
     """直接设定 credits（成员不存在时新建）。"""
     group_id = _as_int(args.group, "群号")
@@ -253,6 +356,30 @@ def register(subparsers: Any) -> None:
         help="credits 增减量（可为负，结果不能为负）",
     )
     add_parser.set_defaults(handler=run_add)
+
+    batch_parser = verbs.add_parser(
+        "add-batch", help="给群内有签到记录的成员批量增减 credits（可额外筛选）"
+    )
+    _pipeline.add_global_options(batch_parser, suppressed=True)
+    batch_parser.add_argument(
+        "-g", "--group", required=True, metavar="群号", help="群号"
+    )
+    batch_parser.add_argument(
+        "--delta",
+        type=int,
+        required=True,
+        metavar="增减量",
+        help="每人增减的 credits（可为负，扣减后为负的成员跳过）",
+    )
+    _signs.add_filter_args(batch_parser)
+    batch_parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="QQ号",
+        help="排除该成员（可重复使用）",
+    )
+    batch_parser.set_defaults(handler=run_add_batch)
 
     set_parser = verbs.add_parser("set", help="直接设定 credits")
     _pipeline.add_global_options(set_parser, suppressed=True)

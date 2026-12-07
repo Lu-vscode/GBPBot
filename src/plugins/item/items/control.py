@@ -147,7 +147,7 @@ async def _handle_use(context: ItemUseContext) -> None:
     )
     behavior = inner.item.behavior
     if behavior is not None and behavior.check is not None:
-        error = behavior.check(inner)
+        error = await behavior.check(inner)
         if error:
             # 获取显示名期间被使用道具的状态已变化：退还本道具
             logger.error(

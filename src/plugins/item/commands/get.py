@@ -17,7 +17,7 @@ item_get_cmd = on_command("item.get", rule=is_type(GroupMessageEvent))
 async def handle_item_get(bot: Bot, event: GroupMessageEvent) -> None:
     """处理 /item.get 命令：测试群中的超级用户获取一件随机道具。
 
-    仅测试群（ITEM_TEST_GROUPS）中的超级用户可用，每次获取一件、无次数
+    仅测试群（共享配置 TEST_GROUPS）中的超级用户可用，每次获取一件、无次数
     限制，抽取概率与签到一致；群号或权限不符时不作响应，也不干预事件
     传播。
     """

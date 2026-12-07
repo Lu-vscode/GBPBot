@@ -7,7 +7,7 @@ from math import ceil
 from PIL import Image
 
 from src.plugins.image import texts
-from src.plugins.image.config import CREDIT_BYTES
+from src.plugins.image.config import CREDIT_BYTES, CREDIT_SURCHARGE
 from src.plugins.image.errors import CompressionError
 
 
@@ -29,8 +29,8 @@ class EncodedImage:
 
 
 def cost_of(data: bytes) -> int:
-    """按字节数计算 credits 消耗（向上取整，至少 1）。"""
-    return max(1, ceil(len(data) / CREDIT_BYTES))
+    """按字节数计算 credits 消耗：向上取整（至少 1 credit），另加基础费用。"""
+    return max(1, ceil(len(data) / CREDIT_BYTES)) + CREDIT_SURCHARGE
 
 
 def _encode(image: Image.Image, *, has_alpha: bool, quality: int) -> tuple[bytes, str]:
@@ -58,15 +58,18 @@ def fit_budget(
     quality: int,
     budget: int,
 ) -> EncodedImage:
-    """把图片压缩到 `budget * 100 KiB` 内，返回编码结果。
+    """把图片压缩到预算扣除基础费用后的 `(budget - 6) * 100 KiB` 内，
+    返回编码结果。
 
-    PNG 体积对尺寸不严格单调，二分结果以实际编码验证通过为准；最小缩放到
-    约 8×8 后仍超预算时抛 CompressionError。
+    预算包含固定的 credits 基础费用（CREDIT_SURCHARGE），只有剩余部分
+    用于图片大小，因此最终扣费（`cost_of`）不会超过预算。PNG 体积对
+    尺寸不严格单调，二分结果以实际编码验证通过为准；最小缩放到约
+    8×8 后仍超预算时抛 CompressionError。
 
     异常:
         CompressionError: 无法压缩到预算内。
     """
-    budget_bytes = budget * CREDIT_BYTES
+    budget_bytes = max(1, budget - CREDIT_SURCHARGE) * CREDIT_BYTES
     data, image_format = _encode(image, has_alpha=has_alpha, quality=quality)
     if len(data) <= budget_bytes:
         return EncodedImage(data, image_format, image.width, image.height)
