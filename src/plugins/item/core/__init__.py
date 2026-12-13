@@ -25,6 +25,7 @@ ItemService（实现见 item/services.py）。
 from src.plugins.item.core.context import ItemStateExpireContext, ItemUseContext
 from src.plugins.item.core.craft import (
     FAILED_PREFIX,
+    GREAT_FAILED_PREFIX,
     GREAT_SUCCESS_PREFIX,
     SUCCESS_PREFIX,
     craft_error,
@@ -102,6 +103,7 @@ from src.plugins.item.storage.states import ItemState
 
 __all__ = [
     "FAILED_PREFIX",
+    "GREAT_FAILED_PREFIX",
     "GREAT_SUCCESS_PREFIX",
     "SUCCESS_PREFIX",
     "ItemBehavior",

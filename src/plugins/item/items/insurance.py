@@ -3,8 +3,9 @@
 
 使用 /item.use <保险编号> <道具1编号> <道具2编号> 合成两件与保险同品质的
 道具：合成产物与概率和默认合成（/item.craft）完全相同，两者共用
-core/craft.py 的抽取与材料校验。合成失败（抽到低一级品质）时，重新获得
-消耗的两件材料、失败的产物照常保留；合成成功与大成功不返还材料。
+core/craft.py 的抽取与材料校验。合成失败（抽到低一级品质）或大失败
+（抽到低两级）时，重新获得消耗的两件材料、失败的产物照常保留；
+合成成功与大成功不返还材料。
 保险道具自身不能作为本组的合成材料（否则耐久消耗与材料移除会对同一
 副本重复结算，见 _can_use）。
 
@@ -17,6 +18,7 @@ from nonebot import logger
 
 from src.plugins.item.core import (
     FAILED_PREFIX,
+    GREAT_FAILED_PREFIX,
     ItemDefinition,
     ItemKind,
     ItemUseContext,
@@ -136,8 +138,8 @@ async def _handle_use(context: ItemUseContext) -> None:
     )
     result_labels = "、".join(result.label for result in results)
     material_labels = f"{first.label}、{second.label}"
-    if prefix == FAILED_PREFIX:
-        # 合成失败：返还两件材料，失败的产物保留
+    if prefix in (FAILED_PREFIX, GREAT_FAILED_PREFIX):
+        # 合成失败或大失败：返还两件材料，失败的产物保留
         await add_items(
             context.group_id, context.user_id, [first.item_id, second.item_id]
         )
@@ -181,7 +183,7 @@ for _item_id, _quality in _INSURANCE_QUALITIES.items():
             effect=(
                 f'使用"/item.use {_item_id} <道具1编号> <道具2编号>"'
                 f"合成两件{quality_label(_quality)}道具，合成产物和概率与默认"
-                "合成相同。若合成失败，重新获得合成消耗的两个道具，"
+                "合成相同。若合成失败或大失败，重新获得合成消耗的两个道具，"
                 "合成产物不回收。"
             ),
             note="保险不是免费的",

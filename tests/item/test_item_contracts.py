@@ -8,7 +8,8 @@
 2. 注册表契约：编号格式、清单升序无重复、品质与分类一一对应、注册校验
    的五类开发错误、功能标签、状态显示名与状态变更序号。
 3. 抽取与合成：各品质池非空、按品质/权重抽取、品质升降夹取、合成结果的
-   三个概率分支、紫色大成功、合成材料校验（库存与可交易数量用桩替换）。
+   四个概率分支、大成功与大失败跨过品质边界（两件金色传说/两件黑色诅咒）、
+   合成材料校验（库存与可交易数量用桩替换）。
 4. 消息与交换：@ 目标解析、道具显示名、交换队列的登记/查找/过期/移除、
    指令注册（基础指令、别名与 item.* 命名空间）。
 
@@ -54,8 +55,8 @@ MAX_ENTRY_LINES = 100
 MIN_CORE_EXPORTS = 55
 MIN_ITEMS = 60
 
-# 紫色史诗大成功获得的道具件数
-GREAT_SUCCESS_COUNT = 2
+# 合成大成功（紫→两件金）/大失败（灰→两件黑诅咒）越过品质边界时的道具件数
+BOUNDARY_COUNT = 2
 
 # core 与 storage 不得依赖的上层子包
 UPPER_PACKAGES = (
@@ -379,9 +380,10 @@ def _check_shift_quality(rec: Recorder, core: Any) -> None:
 
 
 def _check_craft_results(rec: Recorder, core: Any, craft: Any) -> None:
-    """检查合成的三个概率分支与紫色大成功。"""
+    """检查合成的四个概率分支与大成功/大失败跨过品质边界的特例。"""
     cases = (
-        (0.1, core.FAILED_PREFIX, core.Quality.GRAY),
+        (0.05, core.GREAT_FAILED_PREFIX, core.Quality.BLACK_CURSE),
+        (0.2, core.FAILED_PREFIX, core.Quality.GRAY),
         (0.5, core.SUCCESS_PREFIX, core.Quality.GREEN),
         (0.9, core.GREAT_SUCCESS_PREFIX, core.Quality.BLUE),
     )
@@ -402,8 +404,19 @@ def _check_craft_results(rec: Recorder, core: Any, craft: Any) -> None:
         "紫色史诗大成功获得两件金色传说",
         result is not None
         and result[0] == core.GREAT_SUCCESS_PREFIX
-        and len(result[1]) == GREAT_SUCCESS_COUNT
+        and len(result[1]) == BOUNDARY_COUNT
         and all(item.quality is core.Quality.GOLD for item in result[1]),
+        f"实际 {result!r}",
+    )
+
+    craft.random = SimpleNamespace(random=lambda: 0.0)
+    result = core.draw_craft_results(core.Quality.GRAY)
+    rec.truthy(
+        "灰色垃圾大失败获得两件黑色诅咒",
+        result is not None
+        and result[0] == core.GREAT_FAILED_PREFIX
+        and len(result[1]) == BOUNDARY_COUNT
+        and all(item.quality is core.Quality.BLACK_CURSE for item in result[1]),
         f"实际 {result!r}",
     )
 
@@ -659,7 +672,7 @@ async def _run() -> int:
     original_odds = list(craft._craft_odds)
     original_random = craft.random
     try:
-        core.set_craft_odds((0.2, 0.5, 0.3))
+        core.set_craft_odds((0.1, 0.2, 0.5, 0.2))
         _check_craft_results(rec, core, craft)
     finally:
         craft.random = original_random

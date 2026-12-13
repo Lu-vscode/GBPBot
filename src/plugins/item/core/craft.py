@@ -5,8 +5,9 @@
 ITEM_CRAFT_* 配置后经 set_craft_odds 注入，未注入时使用默认概率
 （见 DEFAULT_CRAFT_ODDS）。
 
-品质运算见 shift_quality：灰色垃圾的"低一级"为黑色诅咒，紫色史诗的
-"高两级"改为获得两件金色传说（见 draw_craft_results）。
+品质运算见 shift_quality：灰色垃圾的"低一级"为黑色诅咒，而"低两级"
+（大失败）与紫色史诗的"高两级"（大成功）越过品质边界时，改为获得
+两件黑色诅咒 / 两件金色传说（见 draw_craft_results）。
 """
 
 import random
@@ -15,19 +16,20 @@ from src.plugins.item.core.definition import ItemDefinition, Quality
 from src.plugins.item.core.draw import draw_item_of_quality
 from src.plugins.item.core.inventory import get_item_count, transferable_count
 
-# 合成概率的默认值：品质低一级 / 高一级 / 高两级
-DEFAULT_CRAFT_ODDS = (0.24, 0.75, 0.01)
+# 合成概率的默认值：品质低两级（大失败）/ 低一级 / 高一级 / 高两级
+DEFAULT_CRAFT_ODDS = (0.05, 0.19, 0.75, 0.01)
 
-# 合成结果文案的前缀：抽到低一级品质即"合成失败"
+# 合成结果文案的前缀：抽到低两级品质即"合成大失败"、低一级即"合成失败"
+GREAT_FAILED_PREFIX = "合成大失败"
 FAILED_PREFIX = "合成失败"
 SUCCESS_PREFIX = "合成成功"
 GREAT_SUCCESS_PREFIX = "合成大成功"
 
-# 当前生效的合成概率（低一级、高一级、高两级）
+# 当前生效的合成概率（低两级、低一级、高一级、高两级）
 _craft_odds: list[float] = list(DEFAULT_CRAFT_ODDS)
 
 
-def set_craft_odds(odds: tuple[float, float, float]) -> None:
+def set_craft_odds(odds: tuple[float, float, float, float]) -> None:
     """设置合成概率（主模块解析 ITEM_CRAFT_* 配置后调用）。"""
     _craft_odds[:] = odds
 
@@ -54,26 +56,36 @@ def _draw_one(prefix: str, quality: Quality) -> tuple[str, list[ItemDefinition]]
     return prefix, [item]
 
 
+def _draw_two(prefix: str, quality: Quality) -> tuple[str, list[ItemDefinition]] | None:
+    """从指定品质的池中抽两件作为合成结果；任一件抽不到时返回 None。"""
+    first = draw_item_of_quality(quality)
+    second = draw_item_of_quality(quality)
+    if first is None or second is None:
+        return None
+    return prefix, [first, second]
+
+
 def draw_craft_results(quality: Quality) -> tuple[str, list[ItemDefinition]] | None:
     """抽取合成结果（结果文案前缀与获得的道具列表）；目标品质的道具池
     为空时返回 None。
 
-    结果前缀按抽取档位为"合成失败"（低一级）、"合成成功"（高一级）与
-    "合成大成功"（高两级）；紫色史诗"高两级"超出最高品质时改为获得
-    两件金色传说。
+    结果前缀按抽取档位为"合成大失败"（低两级）、"合成失败"（低一级）、
+    "合成成功"（高一级）与"合成大成功"（高两级）；灰色垃圾"低两级"
+    越过黑色诅咒时改为获得两件黑色诅咒，紫色史诗"高两级"超出最高品质
+    时改为获得两件金色传说。
     """
-    down, up = _craft_odds[0], _craft_odds[1]
+    down2, down, up = _craft_odds[0], _craft_odds[1], _craft_odds[2]
     roll = random.random()
-    if roll < down:
+    if roll < down2:
+        if quality is Quality.GRAY:
+            return _draw_two(GREAT_FAILED_PREFIX, Quality.BLACK_CURSE)
+        return _draw_one(GREAT_FAILED_PREFIX, shift_quality(quality, -2))
+    if roll < down2 + down:
         return _draw_one(FAILED_PREFIX, shift_quality(quality, -1))
-    if roll < down + up:
+    if roll < down2 + down + up:
         return _draw_one(SUCCESS_PREFIX, shift_quality(quality, 1))
     if quality is Quality.PURPLE:
-        first = draw_item_of_quality(Quality.GOLD)
-        second = draw_item_of_quality(Quality.GOLD)
-        if first is None or second is None:
-            return None
-        return GREAT_SUCCESS_PREFIX, [first, second]
+        return _draw_two(GREAT_SUCCESS_PREFIX, Quality.GOLD)
     return _draw_one(GREAT_SUCCESS_PREFIX, shift_quality(quality, 2))
 
 

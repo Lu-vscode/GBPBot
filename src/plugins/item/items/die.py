@@ -1,8 +1,12 @@
 """道具「二阶堂希罗」（编号 659）：金色传说、Buff型。
 
-使用后把本群此刻的决斗分数与品质低于金色传说的道具记入持续 3 天的
-“死亡回溯”状态；使用“/item.659.die”让它们回到记录的那一刻，并失去
-该状态。
+使用后把本群此刻的决斗分数与品质低于金色传说的道具记入“死亡回溯”
+状态，持续时长按“魔女因子”（613）层数计算（层数 // 3 + 1 天）；使用
+“/item.659.die”让它们回到记录的那一刻，并失去该状态。
+
+使用条件：拥有“魔女因子”状态且自己没有“死亡回溯”状态。“魔女因子”的
+状态键与层数格式由 613 魔女化（items/witch.py）定义，层数数据异常时
+按 0 层处理（回溯持续 1 天）。
 
 快照规则：
 
@@ -47,11 +51,16 @@ from src.plugins.item.core import (
     snapshot_group_inventory,
 )
 
-# 道具编号、状态键与状态持续时长（秒）：3 天
+# 道具编号与状态键
 _ITEM_ID = "659"
 _STATE_KEY = f"{_ITEM_ID}.die"
 _STATE_LABEL = "死亡回溯"
-_DURATION_SECONDS = 3 * 86400.0
+
+# “魔女因子”状态（由 613 魔女化定义，见 items/witch.py）：附加数据为
+# {"layers": 层数}；回溯持续时长为层数 // 3 + 1 天
+_FACTOR_STATE_KEY = "613.factor"
+_FACTOR_LAYERS_PER_DAY = 3
+_SECONDS_PER_DAY = 86400.0
 
 # 状态附加数据中的快照键
 _SCORES_KEY = "scores"
@@ -181,15 +190,34 @@ def _count_item_differences(
     return difference
 
 
+def _factor_layers(state: ItemState | None) -> int:
+    """返回“魔女因子”状态的层数（状态缺失或层数数据异常时视为 0 层）。"""
+    if state is None:
+        return 0
+    value = state.data.get("layers")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return 0
+    return value
+
+
 async def _check(context: ItemUseContext) -> str | None:
-    """使用条件：自己身上没有“死亡回溯”状态。"""
+    """使用条件：拥有“魔女因子”状态且自己身上没有“死亡回溯”状态。"""
     if await get_state(context.group_id, context.user_id, _STATE_KEY) is not None:
         return f"你正处于“{_STATE_LABEL}”之中，无法再次使用 {context.item.label}。"
+    if await get_state(context.group_id, context.user_id, _FACTOR_STATE_KEY) is None:
+        return f"体内没有活跃的“魔女因子”，无法使用 {context.item.label}。"
     return None
 
 
 async def _handle_use(context: ItemUseContext) -> None:
-    """使用效果：记录本群此刻的决斗分数与回溯范围内的道具并登记状态。"""
+    """使用效果：记录本群此刻的决斗分数与回溯范围内的道具并登记状态。
+
+    状态持续时长由使用时的“魔女因子”层数决定：层数 // 3 + 1 天。
+    """
+    layers = _factor_layers(
+        await get_state(context.group_id, context.user_id, _FACTOR_STATE_KEY)
+    )
+    days = layers // _FACTOR_LAYERS_PER_DAY + 1
     scores = await get_rank_entries(context.group_id)
     inventory = _filter_snapshot(await snapshot_group_inventory(context.group_id))
     await add_state(
@@ -205,14 +233,14 @@ async def _handle_use(context: ItemUseContext) -> None:
                 _ITEMS_KEY: _encode_items(inventory),
             },
         ),
-        duration_seconds=_DURATION_SECONDS,
+        duration_seconds=days * _SECONDS_PER_DAY,
     )
     item_total = sum(count for items in inventory.values() for count in items.values())
     await context.send(
         f"{context.user_name} 使用了 {context.item.label}。\n"
         f"囚徒编号659的魔法开始刻录：本群 {len(scores)} 名决斗者的分数、"
         f"{item_total} 件品质低于金色传说的道具被记了下来。\n"
-        f"“{_STATE_LABEL}”状态持续3天：\n"
+        f"“{_STATE_LABEL}”状态持续{days}天（魔女因子 {layers} 层）：\n"
         f"使用“/item.{_ITEM_ID}.die”让本群的决斗分数与这些道具回到这一刻，"
         f"并失去“{_STATE_LABEL}”状态。"
     )
@@ -305,12 +333,12 @@ register_item(
         kind=ItemKind.BUFF,
         description="囚徒编号659二阶堂希罗，拥有【死亡回溯】的魔法",
         effect=(
-            "使用后记录本群的决斗分数与品质低于金色传说的道具，获得持续3天的"
-            "“死亡回溯”状态：\n"
+            "使用后记录本群的决斗分数与品质低于金色传说的道具，获得持续"
+            "（“魔女因子”层数//3+1）天的“死亡回溯”状态：\n"
             f'使用"/item.{_ITEM_ID}.die"让本群的决斗分数与品质低于金色传说的'
             "道具回到记录的那一刻，并失去“死亡回溯”状态。"
         ),
-        condition="自己没有“死亡回溯”状态",
+        condition="拥有“魔女因子”状态且自己没有“死亡回溯”状态",
         timing="任意",
         note="囚徒编号659二阶堂希罗，拥有【死亡回溯】的魔法",
         labels=((_STATE_KEY, _STATE_LABEL),),

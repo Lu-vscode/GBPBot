@@ -16,20 +16,20 @@
 
 ## 总览
 
-- 道具总数：70
+- 道具总数：73
 
 ## 品质统计
 
 | 品质 | 道具数 |
 | --- | ---: |
 | 金色传说 | 7 |
-| 紫色史诗 | 7 |
+| 紫色史诗 | 8 |
 | 蓝色稀有 | 10 |
 | 绿色精良 | 12 |
 | 白色普通 | 11 |
-| 灰色垃圾 | 16 |
-| 黑色诅咒 | 7 |
-| 合计 | 70 |
+| 灰色垃圾 | 17 |
+| 黑色诅咒 | 8 |
+| 合计 | 73 |
 
 注：黑色诅咒品质与诅咒型分类在框架中互为充要条件，黑色诅咒道具均为诅咒型
 （定义中可省略 kind，由品质派生）。
@@ -38,14 +38,14 @@
 
 | 分类 | 道具数 |
 | --- | ---: |
-| 消耗型 | 15 |
+| 消耗型 | 16 |
 | 可选型 | 19 |
-| 诅咒型 | 7 |
-| 复合型 | 13 |
+| 诅咒型 | 8 |
+| 复合型 | 14 |
 | 耐久型 | 1 |
 | Buff型 | 10 |
 | 永久型 | 5 |
-| 合计 | 70 |
+| 合计 | 73 |
 
 ## 道具明细
 
@@ -107,8 +107,11 @@
 | 404 | Not Found | 黑色诅咒 | 诅咒型 | [not_found.py](../../src/plugins/item/items/not_found.py) |
 | 406 | 无懈可击 | 绿色精良 | Buff型 | [invulnerable.py](../../src/plugins/item/items/invulnerable.py) |
 | 411 | +1 | 蓝色稀有 | 永久型 | [plus_one_permanent.py](../../src/plugins/item/items/plus_one_permanent.py) |
+| 413 | 特雷德基姆 | 灰色垃圾 | 消耗型 | [witch.py](../../src/plugins/item/items/witch.py) |
 | 444 | 阎王 | 蓝色稀有 | 可选型 | [negative.py](../../src/plugins/item/items/negative.py) |
+| 613 | 魔女化 | 黑色诅咒 | 诅咒型 | [witch.py](../../src/plugins/item/items/witch.py) |
 | 659 | 二阶堂希罗 | 金色传说 | Buff型 | [die.py](../../src/plugins/item/items/die.py) |
+| 666 | 紫藤亚里沙 | 紫色史诗 | 复合型 | [arisa.py](../../src/plugins/item/items/arisa.py) |
 | 677 | 区从天降 | 白色普通 | 消耗型 | [worm.py](../../src/plugins/item/items/worm.py) |
 | 678 | ！？区区？！ | 黑色诅咒 | 诅咒型 | [worm.py](../../src/plugins/item/items/worm.py) |
 | 679 | 狂区之怒 | 灰色垃圾 | 可选型 | [worm.py](../../src/plugins/item/items/worm.py) |

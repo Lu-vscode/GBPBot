@@ -35,8 +35,11 @@ class Config(BaseModel):
     item_draw_gold: Any = None
     """签到抽取金色传说道具的概率，默认 0.005。"""
 
+    item_craft_down2: Any = None
+    """合成获得低两级品质道具（大失败）的概率，默认 0.05。"""
+
     item_craft_down: Any = None
-    """合成获得低一级品质道具的概率，默认 0.24。"""
+    """合成获得低一级品质道具的概率，默认 0.19。"""
 
     item_craft_up: Any = None
     """合成获得高一级品质道具的概率，默认 0.75。"""

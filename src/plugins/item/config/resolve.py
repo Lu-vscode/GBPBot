@@ -92,9 +92,12 @@ def _resolve_draw_weights() -> dict[Quality, float]:
     return weights
 
 
-def _resolve_craft_odds() -> tuple[float, float, float]:
-    """解析合成概率（低一级、高一级、高两级）：总概率不为 1 时归一化。"""
-    default_down, default_up, default_up2 = DEFAULT_CRAFT_ODDS
+def _resolve_craft_odds() -> tuple[float, float, float, float]:
+    """解析合成概率（低两级、低一级、高一级、高两级）：总概率不为 1 时归一化。"""
+    default_down2, default_down, default_up, default_up2 = DEFAULT_CRAFT_ODDS
+    down2 = _parse_probability(
+        plugin_config.item_craft_down2, default_down2, "ITEM_CRAFT_DOWN2"
+    )
     down = _parse_probability(
         plugin_config.item_craft_down, default_down, "ITEM_CRAFT_DOWN"
     )
@@ -102,7 +105,7 @@ def _resolve_craft_odds() -> tuple[float, float, float]:
     up2 = _parse_probability(
         plugin_config.item_craft_up2, default_up2, "ITEM_CRAFT_UP2"
     )
-    total = down + up + up2
+    total = down2 + down + up + up2
     if total <= 0:
         logger.error("道具配置 ITEM_CRAFT_* 的总概率不大于 0，已使用默认合成概率")
         return DEFAULT_CRAFT_ODDS
@@ -110,8 +113,8 @@ def _resolve_craft_odds() -> tuple[float, float, float]:
         total, 1.0, rel_tol=_PROBABILITY_TOLERANCE, abs_tol=_PROBABILITY_TOLERANCE
     ):
         logger.warning(f"道具配置 ITEM_CRAFT_* 的总概率为 {total}（不为 1），已归一化")
-        return down / total, up / total, up2 / total
-    return down, up, up2
+        return down2 / total, down / total, up / total, up2 / total
+    return down2, down, up, up2
 
 
 def _resolve_list_forward_threshold() -> int:
@@ -141,8 +144,8 @@ def _resolve_list_forward_threshold() -> int:
 # 抽取品质的权重（经 core/draw.py 注入抽取逻辑）
 DRAW_WEIGHTS: dict[Quality, float] = _resolve_draw_weights()
 
-# 合成概率（低一级、高一级、高两级，经 core/craft.py 注入合成逻辑）
-CRAFT_ODDS: tuple[float, float, float] = _resolve_craft_odds()
+# 合成概率（低两级、低一级、高一级、高两级，经 core/craft.py 注入合成逻辑）
+CRAFT_ODDS: tuple[float, float, float, float] = _resolve_craft_odds()
 
 # 道具清单改用合并转发的种类数阈值（默认 10）
 LIST_FORWARD_THRESHOLD: int = _resolve_list_forward_threshold()
