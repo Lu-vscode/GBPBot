@@ -12,9 +12,11 @@
 
 行为块不含具体道具，可在同组道具间共享（如保险 132~136）；消耗、可交易
 数量与详情耐久均按被使用/查看的道具编号自动定位状态。其它道具转移耗损
-副本时调用 move_damaged_instance 一并转移剩余耐久（如「强塞」127）。
-示例见 flee.py（886，总耐久 3）、wrath.py（095，总耐久 4、展示
-4/1000000）与 insurance.py（132~136，总耐久 3）。
+副本时调用 move_damaged_instance 一并转移剩余耐久（如「强塞」127），
+按自身状态直接报废副本时调用 exhaust_damaged_instance（如「宝生玛格」
+664），读取耗损副本列表用 remaining_durabilities。示例见 flee.py（886，
+总耐久 3）、wrath.py（095，总耐久 4、展示 4/1000000）与 insurance.py
+（132~136，总耐久 3）。
 """
 
 from collections.abc import Awaitable, Callable
@@ -40,7 +42,7 @@ def _state_key(item_id: str) -> str:
     return f"{item_id}{_STATE_KEY_SUFFIX}"
 
 
-async def _remaining_durabilities(
+async def remaining_durabilities(
     group_id: int, user_id: int, item_id: str
 ) -> list[int]:
     """返回成员身上处于耗损中的该道具副本的剩余耐久列表。
@@ -92,7 +94,7 @@ async def _consume(context: ItemUseContext, *, total: int) -> bool:
     group_id = context.group_id
     user_id = context.user_id
     item_id = context.item.item_id
-    values = await _remaining_durabilities(group_id, user_id, item_id)
+    values = await remaining_durabilities(group_id, user_id, item_id)
     if values:
         values[0] -= 1
         if values[0] <= 0:
@@ -120,7 +122,7 @@ async def _transferable_count(group_id: int, user_id: int, item_id: str) -> int:
     return max(
         0,
         await get_item_count(group_id, user_id, item_id)
-        - len(await _remaining_durabilities(group_id, user_id, item_id)),
+        - len(await remaining_durabilities(group_id, user_id, item_id)),
     )
 
 
@@ -138,7 +140,7 @@ async def _durability_text(
     满耐久。display_total 为耐久条目的分母（展示用总耐久），默认与总
     耐久一致；供展示总耐久与实际总耐久不同的道具使用（如 4/1000000）。
     """
-    values = await _remaining_durabilities(group_id, user_id, item_id)
+    values = await remaining_durabilities(group_id, user_id, item_id)
     shown_total = total if display_total is None else display_total
     if values:
         return f"{values[0]}/{shown_total}"
@@ -157,7 +159,7 @@ async def move_damaged_instance(
     副本时不作修改并返回 None（此时转移的是全新副本）。调用方应在完成
     库存转移后调用；接收方的耗损记录追加在其列表末尾。
     """
-    values = await _remaining_durabilities(group_id, from_user, item_id)
+    values = await remaining_durabilities(group_id, from_user, item_id)
     if not values:
         return None
     remaining = values.pop(0)
@@ -166,9 +168,32 @@ async def move_damaged_instance(
         group_id,
         to_user,
         item_id=item_id,
-        values=[*await _remaining_durabilities(group_id, to_user, item_id), remaining],
+        values=[*await remaining_durabilities(group_id, to_user, item_id), remaining],
     )
     return remaining
+
+
+async def exhaust_damaged_instance(group_id: int, user_id: int, item_id: str) -> bool:
+    """直接报废一件耗损中的副本：该副本从库存移除，耐久记录一并丢弃。
+
+    取最早开始耗损的副本（即详情中显示的那一件）；没有耗损中的副本时
+    不作修改并返回 False（此时整件道具无需额外扣减库存，如耐久已自然
+    归零）。供使用时按自身状态直接报废副本的道具使用（如 664 宝生玛格
+    的已消耗耐久超过“魔女因子”层数//4 时伪装整层崩解）；调用方应在群锁
+    内调用。
+    """
+    values = await remaining_durabilities(group_id, user_id, item_id)
+    if not values:
+        return False
+    if not await remove_item(group_id, user_id, item_id):
+        logger.error(
+            f"副本报废失败：未能从库存移除道具 {item_id}"
+            f"（群 {group_id}，成员 {user_id}）"
+        )
+        return False
+    values.pop(0)
+    await _store(group_id, user_id, item_id=item_id, values=values)
+    return True
 
 
 def durable_behavior(

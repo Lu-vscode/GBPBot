@@ -16,7 +16,7 @@
 
 ## 总览
 
-- 道具总数：73
+- 道具总数：77
 
 ## 品质统计
 
@@ -25,11 +25,11 @@
 | 金色传说 | 7 |
 | 紫色史诗 | 8 |
 | 蓝色稀有 | 10 |
-| 绿色精良 | 12 |
-| 白色普通 | 11 |
-| 灰色垃圾 | 17 |
+| 绿色精良 | 14 |
+| 白色普通 | 12 |
+| 灰色垃圾 | 18 |
 | 黑色诅咒 | 8 |
-| 合计 | 73 |
+| 合计 | 77 |
 
 注：黑色诅咒品质与诅咒型分类在框架中互为充要条件，黑色诅咒道具均为诅咒型
 （定义中可省略 kind，由品质派生）。
@@ -39,13 +39,13 @@
 | 分类 | 道具数 |
 | --- | ---: |
 | 消耗型 | 16 |
-| 可选型 | 19 |
+| 可选型 | 20 |
 | 诅咒型 | 8 |
-| 复合型 | 14 |
+| 复合型 | 15 |
 | 耐久型 | 1 |
-| Buff型 | 10 |
+| Buff型 | 12 |
 | 永久型 | 5 |
-| 合计 | 73 |
+| 合计 | 77 |
 
 ## 道具明细
 
@@ -109,9 +109,13 @@
 | 411 | +1 | 蓝色稀有 | 永久型 | [plus_one_permanent.py](../../src/plugins/item/items/plus_one_permanent.py) |
 | 413 | 特雷德基姆 | 灰色垃圾 | 消耗型 | [witch.py](../../src/plugins/item/items/witch.py) |
 | 444 | 阎王 | 蓝色稀有 | 可选型 | [negative.py](../../src/plugins/item/items/negative.py) |
+| 566 | 原谅 | 灰色垃圾 | 可选型 | [forgive.py](../../src/plugins/item/items/forgive.py) |
+| 569 | 躲藏 | 白色普通 | Buff型 | [coco.py](../../src/plugins/item/items/coco.py) |
 | 613 | 魔女化 | 黑色诅咒 | 诅咒型 | [witch.py](../../src/plugins/item/items/witch.py) |
 | 659 | 二阶堂希罗 | 金色传说 | Buff型 | [die.py](../../src/plugins/item/items/die.py) |
+| 664 | 宝生玛格 | 绿色精良 | 复合型 | [margo.py](../../src/plugins/item/items/margo.py) |
 | 666 | 紫藤亚里沙 | 紫色史诗 | 复合型 | [arisa.py](../../src/plugins/item/items/arisa.py) |
+| 669 | 泽渡可可 | 绿色精良 | Buff型 | [coco.py](../../src/plugins/item/items/coco.py) |
 | 677 | 区从天降 | 白色普通 | 消耗型 | [worm.py](../../src/plugins/item/items/worm.py) |
 | 678 | ！？区区？！ | 黑色诅咒 | 诅咒型 | [worm.py](../../src/plugins/item/items/worm.py) |
 | 679 | 狂区之怒 | 灰色垃圾 | 可选型 | [worm.py](../../src/plugins/item/items/worm.py) |

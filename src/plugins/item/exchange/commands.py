@@ -13,9 +13,11 @@ from src.plugins._shared.config import get_bot_list
 from src.plugins.item.core import (
     ItemDefinition,
     exchange_items,
+    exchange_target_error,
     get_item,
     get_item_count,
     is_item_id,
+    run_exchange_hooks,
     transferable_count,
 )
 from src.plugins.item.exchange.queue import (
@@ -53,6 +55,17 @@ EXCHANGE_PAIR_ACTIVE = (
 _BOT_LIST = get_bot_list()
 
 
+async def _exchange_block(event: GroupMessageEvent, target: int) -> str | None:
+    """返回阻断本次交换的错误文案（无阻断时为 None）。
+
+    双方之间已有进行中的交换、或目标正在“躲藏”等道具拦截条件成立时
+    由本函数返回对应文案。
+    """
+    if find_pair_exchange(event.group_id, event.user_id, target) is not None:
+        return EXCHANGE_PAIR_ACTIVE
+    return await exchange_target_error(event.group_id, event.user_id, target)
+
+
 async def _start_exchange(
     bot: Bot,
     event: GroupMessageEvent,
@@ -75,8 +88,9 @@ async def _start_exchange(
         return f"{target_name} 未拥有道具 {second.label}。"
     if await transferable_count(event.group_id, target, second.item_id) < 1:
         return f"{target_name} 的道具 {second.label} 目前无法用于交换。"
-    if find_pair_exchange(event.group_id, event.user_id, target) is not None:
-        return EXCHANGE_PAIR_ACTIVE
+    block = await _exchange_block(event, target)
+    if block is not None:
+        return block
     exchange = PendingExchange(
         group_id=event.group_id,
         initiator_id=event.user_id,
@@ -146,6 +160,10 @@ async def handle_item_exchange(
         f"{result.target_name} 可在 {minutes} 分钟内使用 "
         f"/item.exchange.accept @{result.initiator_name} 接受，"
         f"或 /item.exchange.reject @{result.initiator_name} 拒绝。",
+    )
+    # 交换已登记：通知道具模块本次发起（如「躲藏」持有者因此暴露行踪）
+    await run_exchange_hooks(
+        bot, result.group_id, result.initiator_id, result.initiator_name
     )
 
 

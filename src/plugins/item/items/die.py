@@ -2,7 +2,8 @@
 
 使用后把本群此刻的决斗分数与品质低于金色传说的道具记入“死亡回溯”
 状态，持续时长按“魔女因子”（613）层数计算（层数 // 3 + 1 天）；使用
-“/item.659.die”让它们回到记录的那一刻，并失去该状态。
+“/item.659.die”让它们回到记录的那一刻、获得一件 613 魔女化，并失去
+该状态。
 
 使用条件：拥有“魔女因子”状态且自己没有“死亡回溯”状态。“魔女因子”的
 状态键与层数格式由 613 魔女化（items/witch.py）定义，层数数据异常时
@@ -16,7 +17,11 @@
   不参与回溯，保持回溯时的当前库存；
 - 库存按使用后的现状记录，因此不包含本次被消耗的这一件 659，使用者
   手上其余的副本照常记录；
-- 状态到期后静默消失，不改变决斗分数与库存。
+- 状态到期后静默消失，不改变决斗分数与库存；
+- 回溯成功（无论是否真的改动了数据）后，使用者按黑色诅咒获得流程
+  得到一件 613 魔女化：详细信息照常发送、可被其它道具的诅咒拦截钩子
+  拦下，未被拦下时自动使用（“魔女因子”加 1 层）；回溯记录已损坏
+  时不发放。
 
 快照保存在状态的附加数据（ItemState.data）中：
 
@@ -27,7 +32,7 @@
 
 from typing import Any
 
-from nonebot import on_command
+from nonebot import logger, on_command
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
 from nonebot.rule import is_type
 
@@ -39,6 +44,7 @@ from src.plugins.item.core import (
     ItemState,
     ItemUseContext,
     Quality,
+    acquire_curse,
     add_state,
     add_user_scores,
     get_item,
@@ -61,6 +67,9 @@ _STATE_LABEL = "死亡回溯"
 _FACTOR_STATE_KEY = "613.factor"
 _FACTOR_LAYERS_PER_DAY = 3
 _SECONDS_PER_DAY = 86400.0
+
+# 回溯成功后发放的黑色诅咒（613 魔女化，见 items/witch.py）
+_WITCH_ID = "613"
 
 # 状态附加数据中的快照键
 _SCORES_KEY = "scores"
@@ -285,6 +294,23 @@ def _backtrack_text(name: str, changed_members: int, changed_items: int) -> str:
     return "\n".join(lines)
 
 
+async def _grant_witch(bot: Bot, group_id: int, user_id: int, name: str) -> None:
+    """回溯成功后让使用者获得一件 613 魔女化（走黑色诅咒获得流程）。
+
+    与其它产出诅咒的道具一致：详细信息先以合并转发发送，再询问诅咒
+    拦截钩子，未被拦下时自动使用（“魔女因子”加 1 层）。
+    """
+    curse = get_item(_WITCH_ID)
+    if curse is None or curse.quality is not Quality.BLACK_CURSE:
+        # 不可达：613 由 items/witch.py 注册为黑色诅咒
+        logger.error(
+            f"死亡回溯：道具 {_WITCH_ID} 缺失或不是黑色诅咒，本次未发放"
+            f"（群 {group_id}，成员 {user_id}）"
+        )
+        return
+    await acquire_curse(bot, group_id, user_id, name, curse)
+
+
 die_cmd = on_command(f"item.{_ITEM_ID}.die", rule=is_type(GroupMessageEvent))
 
 
@@ -292,12 +318,14 @@ die_cmd = on_command(f"item.{_ITEM_ID}.die", rule=is_type(GroupMessageEvent))
 async def handle_item_die(bot: Bot, event: GroupMessageEvent) -> None:
     """处理 /item.659.die 命令：本群决斗分数与道具回到记录的那一刻。
 
-    仅限持有“死亡回溯”状态的成员使用，其它成员使用时静默失败。
+    仅限持有“死亡回溯”状态的成员使用，其它成员使用时静默失败。回溯
+    成功后使用者还会按黑色诅咒获得流程得到一件 613 魔女化。
     """
     if await get_state(event.group_id, event.user_id, _STATE_KEY) is None:
         # 不具有“死亡回溯”状态：静默失败
         return
     name = sender_display_name(event)
+    backtracked = False
     # 群锁：库存整群替换与分数回溯需要在同一段内完成，避免被同群的
     # 其它道具操作插入（也与 /item.use 等指令互斥）
     async with group_lock(event.group_id):
@@ -321,8 +349,12 @@ async def handle_item_die(bot: Bot, event: GroupMessageEvent) -> None:
             )
             changed_members = await _restore_scores(event.group_id, scores)
             await remove_state(event.group_id, event.user_id, _STATE_KEY)
+            backtracked = True
             text = _backtrack_text(name, changed_members, changed_items)
     await send_group_text(bot, event.group_id, text, event.message_id, label="道具消息")
+    if backtracked:
+        # 锁外发放：613 只涉及状态与消息，不参与本群库存整体替换
+        await _grant_witch(bot, event.group_id, event.user_id, name)
 
 
 register_item(
@@ -336,7 +368,8 @@ register_item(
             "使用后记录本群的决斗分数与品质低于金色传说的道具，获得持续"
             "（“魔女因子”层数//3+1）天的“死亡回溯”状态：\n"
             f'使用"/item.{_ITEM_ID}.die"让本群的决斗分数与品质低于金色传说的'
-            "道具回到记录的那一刻，并失去“死亡回溯”状态。"
+            "道具回到记录的那一刻，并获得黑色诅咒“613 魔女化”，"
+            "失去“死亡回溯”状态。"
         ),
         condition="拥有“魔女因子”状态且自己没有“死亡回溯”状态",
         timing="任意",

@@ -13,7 +13,9 @@ iter_items、has_tag 等）、库存与状态 API、使用流程与钩子、抽�
 - inventory.py / states.py：库存与状态 API（组合 storage/ 的读写原语）；
 - naming.py：状态驱动的群消息显示名改写（称呼类道具登记规则）；
 - scores.py / sign_bonus.py：决斗分数服务的桥接与签到分数加成；
-- draw.py / craft.py / durability.py：随机抽取、合成与耐久型行为。
+- draw.py / craft.py / durability.py：随机抽取、合成与耐久型行为；
+- actions.py：成员行动与使用对象的拦截钩子（使用对象、交换发起与
+  交换发起通知）。
 
 群锁（group_lock）经本包转出：道具子指令需要在同一段互斥区内完成
 多步写操作时使用（如「二阶堂希罗」回溯时的整群库存替换与分数恢复）。
@@ -22,6 +24,14 @@ iter_items、has_tag 等）、库存与状态 API、使用流程与钩子、抽�
 ItemService（实现见 item/services.py）。
 """
 
+from src.plugins.item.core.actions import (
+    add_exchange_guard,
+    add_exchange_hook,
+    add_use_target_guard,
+    exchange_target_error,
+    run_exchange_hooks,
+    use_target_error,
+)
 from src.plugins.item.core.context import ItemStateExpireContext, ItemUseContext
 from src.plugins.item.core.craft import (
     FAILED_PREFIX,
@@ -46,7 +56,12 @@ from src.plugins.item.core.draw import (
     draw_random_item,
     set_draw_weights,
 )
-from src.plugins.item.core.durability import durable_behavior, move_damaged_instance
+from src.plugins.item.core.durability import (
+    durable_behavior,
+    exhaust_damaged_instance,
+    move_damaged_instance,
+    remaining_durabilities,
+)
 from src.plugins.item.core.inventory import (
     add_item,
     add_items,
@@ -116,12 +131,15 @@ __all__ = [
     "Quality",
     "acquire_curse",
     "add_curse_interceptor",
+    "add_exchange_guard",
+    "add_exchange_hook",
     "add_item",
     "add_item_use_hook",
     "add_items",
     "add_name_rule",
     "add_state",
     "add_states",
+    "add_use_target_guard",
     "add_user_score",
     "add_user_scores",
     "craft_error",
@@ -131,6 +149,8 @@ __all__ = [
     "draw_random_item",
     "durable_behavior",
     "exchange_items",
+    "exchange_target_error",
+    "exhaust_damaged_instance",
     "get_highest_score_user",
     "get_item",
     "get_item_count",
@@ -152,11 +172,13 @@ __all__ = [
     "quality_label",
     "register_item",
     "register_items",
+    "remaining_durabilities",
     "remove_item",
     "remove_items",
     "remove_state",
     "remove_states",
     "restore_group_inventory",
+    "run_exchange_hooks",
     "run_item_use",
     "set_craft_odds",
     "set_draw_weights",
@@ -168,4 +190,5 @@ __all__ = [
     "state_label",
     "state_version",
     "transferable_count",
+    "use_target_error",
 ]

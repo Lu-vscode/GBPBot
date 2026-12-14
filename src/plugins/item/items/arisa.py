@@ -3,9 +3,9 @@
 复合构成：永久型——使用后获得永久有效的“点火”状态；可选型——使用
 指令需要额外指定黑色诅咒道具编号。两者叠加，故记为复合型。
 
-使用 /item.use 666 <黑色诅咒道具编号> 消耗一件 666，指定一种黑色诅咒，
-并获得 n² 层永久“点火”状态（n 为使用时的“魔女因子”层数）。使用条件：
-持有“魔女因子”状态。
+使用 /item.use 666 <黑色诅咒道具编号> 消耗一件 666，指定一种黑色诅咒
+（不能指定 613 魔女化），并获得 n² 层永久“点火”状态（n 为使用时的
+“魔女因子”层数）。使用条件：持有“魔女因子”状态。
 
 “点火”状态有效期间，获得所指定的黑色诅咒时，诅咒先被烧毁：诅咒的
 详细信息照常发送，但诅咒失去（诅咒本就不写入库存）、效果不执行，
@@ -50,8 +50,10 @@ _STATE_KEY = f"{_ITEM_ID}.ignite"
 _STATE_LABEL = "点火"
 
 # “魔女因子”状态键（由 613 魔女化定义，见 items/witch.py）：附加数据为
-# {"layers": 层数}；“点火”的层数为使用时魔女因子层数的平方
-_FACTOR_STATE_KEY = "613.factor"
+# {"layers": 层数}；“点火”的层数为使用时魔女因子层数的平方。613 本身
+# 不能被指定为焚毁目标（它就是魔女因子的来源）
+_FACTOR_ITEM_ID = "613"
+_FACTOR_STATE_KEY = f"{_FACTOR_ITEM_ID}.factor"
 
 # 状态附加数据中的层数与指定诅咒编号
 _LAYERS_KEY = "layers"
@@ -80,6 +82,8 @@ async def _check(context: ItemUseContext) -> str | None:
         return f"道具 {context.args[0]} 不存在。"
     if target.quality is not Quality.BLACK_CURSE:
         return f"{target.label} 不是黑色诅咒，{context.item.label} 只能焚毁黑色诅咒。"
+    if target.item_id == _FACTOR_ITEM_ID:
+        return f"不能焚毁 {target.label}：它就是“魔女因子”的来源。"
     factor = await get_state(context.group_id, context.user_id, _FACTOR_STATE_KEY)
     if _layers_of(factor) < 1:
         return f"体内没有活跃的“魔女因子”，无法使用 {context.item.label}。"
@@ -165,8 +169,9 @@ register_item(
         kind=ItemKind.COMPOSITE,
         description="点火焚毁一种诅咒",
         effect=(
-            f'使用"/item.use {_ITEM_ID} <黑色诅咒道具编号>"后，'
-            "获得n²层永久的“点火”状态（n为“魔女因子”层数）。\n"
+            f"使用“/item.use {_ITEM_ID} <黑色诅咒道具编号>”获得针对特定黑色"
+            "诅咒道具（613 魔女化除外）的n^2层永久“点火”状态"
+            "（n为“魔女因子”层数）。\n"
             "“点火”状态：当获得特定的黑色诅咒道具时，"
             "在其生效前销毁该道具并减少一层“点火”状态。"
         ),

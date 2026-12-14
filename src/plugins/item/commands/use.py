@@ -12,6 +12,7 @@ from src.plugins.item.core import (
     get_item_count,
     is_item_id,
     run_item_use,
+    use_target_error,
 )
 from src.plugins.item.messaging import parse_use_targets, send_text, sender_name
 from src.plugins.item.storage import group_lock
@@ -50,6 +51,14 @@ async def handle_item_use(
             )
             return
         targets = parse_use_targets(args, event)
+        # 使用对象拦截：目标是使用者自己时不询问（如道具有意对自己使用）
+        for target in targets:
+            if target == event.user_id:
+                continue
+            error = await use_target_error(event.group_id, event.user_id, target)
+            if error is not None:
+                await send_text(bot, event.group_id, error, reply_to=event.message_id)
+                return
         context = ItemUseContext(
             bot=bot,
             group_id=event.group_id,
