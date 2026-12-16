@@ -1,8 +1,8 @@
 """道具使用与状态到期的上下文对象（注入给道具模块的钩子）。
 
 ItemUseContext 随 /item.use、诅咒自动使用与道具效果复用传递；状态到期
-回调（ItemBehavior.expire）拿到 ItemStateExpireContext，到期时刻没有消息
-事件，发送所需信息由道具模块在状态附加数据中自行保存。
+回调（StateSpec.expire）拿到 StateExpireContext，到期时刻没有消息事件，
+发送所需信息由道具模块在强类型状态附加数据中自行保存。
 """
 
 from dataclasses import dataclass
@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from src.plugins._shared.onebot import send_group_text
 from src.plugins.item.core.definition import ItemDefinition
 from src.plugins.item.core.scores import add_user_score
-from src.plugins.item.storage.states import ItemState
+from src.plugins.item.core.state_spec import ItemState, StateData
 
 if TYPE_CHECKING:
     from nonebot.adapters.onebot.v11 import Bot
@@ -62,11 +62,11 @@ class ItemUseContext:
 
 
 @dataclass
-class ItemStateExpireContext:
+class StateExpireContext[M: StateData]:
     """一条过期状态被清理时的上下文（注入给道具模块的到期回调）。
 
     到期时刻没有消息事件，机器人实例等发送所需信息由道具模块在
-    状态附加数据（ItemState.data）中自行保存。
+    强类型状态附加数据中自行保存（如显示名快照与机器人 ID）。
     """
 
     group_id: int
@@ -75,5 +75,8 @@ class ItemStateExpireContext:
     user_id: int
     """状态所属成员 QQ 号。"""
 
-    state: ItemState
-    """被清理的过期状态（附加数据可用于恢复业务信息）。"""
+    slot: str
+    """状态槽位（单例状态为空字符串）。"""
+
+    state: ItemState[M]
+    """被清理的过期状态（强类型附加数据可用于恢复业务信息）。"""

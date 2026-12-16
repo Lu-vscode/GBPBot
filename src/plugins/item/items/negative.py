@@ -1,6 +1,8 @@
 """道具「负号」组（编号 044、106、107、444）：由给决斗分数加负号衍生的道具。
 
-- 044 自刎归天（灰色垃圾、消耗型）：使自己的决斗分数变为原始分数的负绝对值。
+- 044 自刎归天（灰色垃圾、消耗型）：使自己的决斗分数变为原始分数的负绝对值；
+  若持有 659 二阶堂希罗，还会获得 613 魔女化（黑色诅咒获得流程：先发送
+  完整信息、未被拦截时自动使用）。
 - 106 反转（紫色史诗、可选型）：使用 /item.use 106 @成员 使该成员的决斗
   分数变为相反数（可以对自己使用）。
 - 107 涅槃（蓝色稀有、消耗型）：50% 的概率使自己的决斗分数变为原始分数的
@@ -11,6 +13,8 @@
 
 import random
 
+from nonebot import logger
+
 from src.plugins._shared.onebot import member_display_name
 from src.plugins.item.core import (
     ItemBehavior,
@@ -18,7 +22,10 @@ from src.plugins.item.core import (
     ItemKind,
     ItemUseContext,
     Quality,
+    acquire_curse,
     add_user_score,
+    get_item,
+    get_item_count,
     get_lowest_score_user,
     get_user_score,
     register_item,
@@ -26,6 +33,10 @@ from src.plugins.item.core import (
 
 # 涅槃的生效概率
 _NIRVANA_CHANCE = 0.5
+
+# 持有 659 时使用「自刎归天」触发的禁忌：获得 613 魔女化
+_SELF_KILL_COMPANION_ID = "659"
+_CURSE_ITEM_ID = "613"
 
 
 async def _lowest_only_error(context: ItemUseContext) -> str | None:
@@ -36,16 +47,35 @@ async def _lowest_only_error(context: ItemUseContext) -> str | None:
 
 
 async def _handle_suicide(context: ItemUseContext) -> None:
-    """自刎归天：使自己的决斗分数变为原始分数的负绝对值。"""
-    old = await get_user_score(context.group_id, context.user_id)
+    """自刎归天：使自己的决斗分数变为原始分数的负绝对值；
+    持有 659 二阶堂希罗时获得 613 魔女化。
+
+    分数没有变化（已经是负绝对值）时同样触发魔女化：本次使用已消耗。
+    诅咒经黑色诅咒获得流程处理（先发送完整信息，未被拦截时自动使用）。
+    """
+    group_id = context.group_id
+    user_id = context.user_id
+    old = await get_user_score(group_id, user_id)
     new = -abs(old)
     if new == old:
         await context.send(f"你使用了 {context.item.label}，你的决斗分数没有变化。")
+    else:
+        await context.add_score(new - old)
+        await context.send(
+            f"你使用了 {context.item.label}，你的决斗分数从 {old} 变为 {new}。"
+        )
+    if await get_item_count(group_id, user_id, _SELF_KILL_COMPANION_ID) < 1:
         return
-    await context.add_score(new - old)
+    curse = get_item(_CURSE_ITEM_ID)
+    if curse is None:
+        # 不可达：613 与本道具同属本插件，注册表运行期不变
+        logger.error(f"自刎归天：诅咒道具 {_CURSE_ITEM_ID} 未注册（群 {group_id}）")
+        return
     await context.send(
-        f"你使用了 {context.item.label}，你的决斗分数从 {old} 变为 {new}。"
+        f"你身上还带着 {_SELF_KILL_COMPANION_ID} 二阶堂希罗，"
+        "临终的魔法被唤醒——魔女因子开始躁动。"
     )
+    await acquire_curse(context.bot, group_id, user_id, context.user_name, curse)
 
 
 async def _can_use_reverse(context: ItemUseContext) -> str | None:
@@ -137,7 +167,10 @@ register_item(
         quality=Quality.GRAY,
         kind=ItemKind.CONSUMABLE,
         description="死是凉爽的夏夜。",
-        effect="使用后使自己的决斗分数变为原始分数的负绝对值。",
+        effect=(
+            "使用后使自己的决斗分数变为原始分数的负绝对值，"
+            "若持有659 二阶堂希罗，则获得613 魔女化。"
+        ),
         note="你死了，我们吃什么。",
         behavior=ItemBehavior(
             use=_handle_suicide,

@@ -19,7 +19,6 @@ import random
 import re
 import time
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Any
 
 from nonebot import get_bots, logger, on_command
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message
@@ -28,34 +27,32 @@ from nonebot.rule import is_type
 
 from src.plugins._shared.onebot import send_group_text, truncate_name
 from src.plugins.item.core import (
+    TIME_ZONE_STATE,
     ItemBehavior,
     ItemDefinition,
     ItemKind,
-    ItemState,
-    ItemStateExpireContext,
     ItemUseContext,
     Quality,
+    StateData,
+    StateExpireContext,
+    StateSpec,
     add_item,
-    add_state,
     add_user_score,
     durable_behavior,
     get_state,
     get_user_score,
     register_item,
+    register_state,
     remove_state,
+    set_state,
 )
 
-# 道具编号与状态键
+# 道具编号
 _ITEM_ID = "250"
-_STATE_KEY = "curse.250"
 
 # 奖品「華為手錶」的编号与总耐久：答对时按剩余回答时长决定是否发放
 _WATCH_ITEM_ID = "251"
 _WATCH_DURABILITY_TOTAL = 3
-
-# 「晨昏颠倒」（722）的状态键：持有该状态时手表显示对应时区的时间
-# （状态由道具模块 items/time_zone.py 登记）
-_TIME_ZONE_STATE_KEY = "722.time_zone"
 
 # 解题限时（分钟）与换算后的秒数：自出题时刻起共 10 分钟
 _SOLVE_MINUTES = 10
@@ -83,6 +80,14 @@ _PROBLEMS: tuple[tuple[str, int], ...] = (
 )
 
 
+class QuizData(StateData):
+    """数学难题状态的数据：答案、登记时的成员显示名与机器人 ID 快照。"""
+
+    answer: int
+    name: str
+    bot_id: str
+
+
 def _parse_answer(text: str) -> int | None:
     """把回答文本解析为整数，参数不合法（含空参数）时返回 None。"""
     if not re.fullmatch(r"[+-]?\d+", text):
@@ -102,9 +107,9 @@ def _reward_chance(expires_at: float | None, now: float) -> float:
     return min(remaining_minutes / _SOLVE_MINUTES, 1.0)
 
 
-def _state_name(data: dict[str, Any], user_id: int) -> str:
-    """从状态附加数据中取出成员显示名（缺失时回退为 QQ 号，并截断）。"""
-    raw = str(data.get("user_name") or "").strip()
+def _display_name(data: QuizData, user_id: int) -> str:
+    """从状态数据中取出成员显示名（缺失时回退为 QQ 号，并截断）。"""
+    raw = data.name.strip()
     if not raw:
         return f"QQ {user_id}"
     return truncate_name(raw)
@@ -124,17 +129,14 @@ async def _handle_use(context: ItemUseContext) -> None:
     用户马上作答也能被正常受理。
     """
     statement, answer = random.choice(_PROBLEMS)
-    await add_state(
+    await set_state(
         context.group_id,
         context.user_id,
-        state=ItemState(
-            key=_STATE_KEY,
-            item_id=_ITEM_ID,
-            data={
-                "answer": answer,
-                "user_name": context.user_name,
-                "bot_self_id": context.bot.self_id,
-            },
+        _QUIZ_STATE,
+        QuizData(
+            answer=answer,
+            name=context.user_name,
+            bot_id=context.bot.self_id,
         ),
         duration_seconds=_SOLVE_SECONDS,
     )
@@ -155,20 +157,15 @@ async def handle_item_math_answer(
     bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()
 ) -> None:
     """处理 /item.250.answer 命令：回答进行中的数学难题。"""
-    state = await get_state(event.group_id, event.user_id, _STATE_KEY)
+    state = await get_state(event.group_id, event.user_id, _QUIZ_STATE)
     if state is None:
         # 没有进行中的挑战：静默忽略
         return
     data = state.data
-    name = _state_name(data, event.user_id)
+    name = _display_name(data, event.user_id)
     # 同步段：先删除状态再判定与结算，避免并发指令重复回答
-    await remove_state(event.group_id, event.user_id, _STATE_KEY)
-    answer = data.get("answer")
-    correct = (
-        isinstance(answer, int)
-        and not isinstance(answer, bool)
-        and _parse_answer(args.extract_plain_text().strip()) == answer
-    )
+    await remove_state(event.group_id, event.user_id, _QUIZ_STATE)
+    correct = _parse_answer(args.extract_plain_text().strip()) == data.answer
     if correct:
         chance = _reward_chance(state.expires_at, time.time())
         if random.random() >= chance:
@@ -200,20 +197,19 @@ async def handle_item_math_answer(
     )
 
 
-async def _handle_state_expire(context: ItemStateExpireContext) -> None:
+async def _handle_state_expire(context: StateExpireContext[QuizData]) -> None:
     """状态到期回调：分数归零并立即尝试发送到期提示。
 
     机器人不在线或发送失败时只记录日志、不补发（发送失败已由
     send_group_text 内部记录 warning）。
     """
     data = context.state.data
-    name = _state_name(data, context.user_id)
+    name = _display_name(data, context.user_id)
     await _zero_score(context.group_id, context.user_id, name)
-    bot_id = str(data.get("bot_self_id") or "")
-    bot = get_bots().get(bot_id)
+    bot = get_bots().get(data.bot_id)
     if not isinstance(bot, Bot):
         logger.warning(
-            f"数学难题到期提示未发送：机器人 {bot_id or '未知'} 不在线"
+            f"数学难题到期提示未发送：机器人 {data.bot_id or '未知'} 不在线"
             f"（群 {context.group_id}，成员 {context.user_id}）"
         )
         return
@@ -225,21 +221,13 @@ async def _handle_state_expire(context: ItemStateExpireContext) -> None:
 async def _time_zone(context: ItemUseContext) -> tuple[int, str] | None:
     """返回「晨昏颠倒」状态的时区 (分钟偏移, 显示文本)，未持有时返回 None。
 
-    状态由道具模块 items/time_zone.py 登记：道具模块之间只经 core 的状态
-    API 交互，故此处直接使用该模块约定的状态键与附加数据字段
-    （offset_minutes 为整型分钟偏移、label 为 UTC±H[:MM] 显示文本）。
-    附加数据缺失或类型异常时按未持有状态处理。
+    状态声明 TIME_ZONE_STATE（数据模型 TimeZoneData）由 core 共享定义，
+    道具模块 items/time_zone.py 登记该状态；显示文本取模型的 label 计算属性。
     """
-    state = await get_state(context.group_id, context.user_id, _TIME_ZONE_STATE_KEY)
+    state = await get_state(context.group_id, context.user_id, TIME_ZONE_STATE)
     if state is None:
         return None
-    offset = state.data.get("offset_minutes")
-    label = state.data.get("label")
-    if not isinstance(offset, int) or isinstance(offset, bool):
-        return None
-    if not isinstance(label, str) or not label:
-        return None
-    return offset, label
+    return state.data.offset_minutes, state.data.label
 
 
 async def _handle_watch_use(context: ItemUseContext) -> None:
@@ -260,6 +248,16 @@ async def _handle_watch_use(context: ItemUseContext) -> None:
     await context.send(f"现在是{now}（{label}）")
 
 
+_QUIZ_STATE: StateSpec[QuizData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.quiz",
+        item_id=_ITEM_ID,
+        label=None,
+        data_model=QuizData,
+        expire=_handle_state_expire,
+    )
+)
+
 register_item(
     ItemDefinition(
         item_id=_ITEM_ID,
@@ -268,14 +266,13 @@ register_item(
         description="花點時間挑戰數學有趣的難題",
         effect=(
             "Bot会发送随机高等数学难题，答案一定是整数，限时10min。"
-            '在规定时间内使用"/item.250.answer <答案>"回答，'
+            f'在规定时间内使用"/item.{_ITEM_ID}.answer <答案>"回答，'
             "回答正确即可解除诅咒，回答错误或超时决斗分数直接归零。"
         ),
         timing="自动使用",
         note="發自我的手機",
         behavior=ItemBehavior(
             use=_handle_use,
-            expire=_handle_state_expire,
         ),
     )
 )

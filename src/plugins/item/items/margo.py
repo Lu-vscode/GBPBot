@@ -26,27 +26,29 @@ from nonebot import logger
 from src.plugins._shared.config import get_bot_list
 from src.plugins._shared.onebot import member_display_name
 from src.plugins.item.core import (
+    FACTOR_STATE,
     ItemDefinition,
     ItemKind,
-    ItemState,
     ItemUseContext,
+    NameOverrideData,
     Quality,
+    StateSpec,
     add_name_rule,
-    add_state,
     durable_behavior,
     exhaust_damaged_instance,
     get_state,
     name_variants,
     register_item,
+    register_state,
     remaining_durabilities,
+    set_state,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-# 道具编号、状态键与状态显示名
+# 道具编号、状态 ID 与状态显示名
 _ITEM_ID = "664"
-_STATE_KEY = f"{_ITEM_ID}.mimic"
 _STATE_NAME = "模仿"
 
 # “模仿”状态的持续时长（秒）：1 天
@@ -55,35 +57,21 @@ _DURATION_SECONDS = 86400.0
 # 总耐久（4/4）：每使用一次扣 1 点
 _DURABILITY_TOTAL = 4
 
-# “魔女因子”状态键（由 613 魔女化定义，见 items/witch.py）：附加数据为
-# {"layers": 层数}；已消耗耐久高于 层数 // 4 时整件副本崩解
-_FACTOR_STATE_KEY = "613.factor"
+# “魔女因子”层数换算（共享声明 FACTOR_STATE，由 613 魔女化产生，见
+# items/witch.py）：已消耗耐久高于 层数 // 4 时整件副本崩解
 _FACTOR_LAYERS_PER_USE = 4
-
-# 状态附加数据中保存的键：模仿对象名称与“魔女因子”层数
-_MIMIC_KEY = "mimic"
-_LAYERS_KEY = "layers"
 
 # 用法提示文案（使用对象须以 @ 形式给出）
 _USAGE = f"请 @ 一位模仿对象，用法：/item.use {_ITEM_ID} @群成员"
 
-
-def _layers_of(state: ItemState | None) -> int:
-    """返回“魔女因子”的层数（状态缺失或数据异常时视为 0 层）。"""
-    if state is None:
-        return 0
-    value = state.data.get(_LAYERS_KEY)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        return 0
-    return value
-
-
-def _mimic_of(state: ItemState) -> str | None:
-    """从状态附加数据中取出模仿对象名称，缺失时表示不改写称呼。"""
-    value = state.data.get(_MIMIC_KEY)
-    if isinstance(value, str) and value:
-        return value
-    return None
+_MIMIC_STATE: StateSpec[NameOverrideData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.mimic",
+        item_id=_ITEM_ID,
+        label=_STATE_NAME,
+        data_model=NameOverrideData,
+    )
+)
 
 
 async def _can_use(context: ItemUseContext) -> str | None:
@@ -93,8 +81,8 @@ async def _can_use(context: ItemUseContext) -> str | None:
         return _USAGE
     if target_id in get_bot_list() or context.bot.self_id == str(target_id):
         return f"不能让机器人成为“{_STATE_NAME}”的对象。"
-    state = await get_state(context.group_id, context.user_id, _FACTOR_STATE_KEY)
-    if _layers_of(state) < 1:
+    factor = await get_state(context.group_id, context.user_id, FACTOR_STATE)
+    if factor is None or factor.data.layers < 1:
         return f"体内没有活跃的“魔女因子”，无法使用 {context.item.label}。"
     return None
 
@@ -114,7 +102,7 @@ async def _handle_use(context: ItemUseContext) -> None:
     group_id = context.group_id
     user_id = context.user_id
     user_name = context.user_name
-    existing = await get_state(group_id, user_id, _STATE_KEY)
+    existing = await get_state(group_id, user_id, _MIMIC_STATE)
     remaining = await remaining_durabilities(group_id, user_id, _ITEM_ID)
     if target_id == user_id:
         target_name = user_name
@@ -137,14 +125,11 @@ async def _handle_use(context: ItemUseContext) -> None:
     else:
         lines.append(f"魔女因子撑不住这场表演，{context.item.name} 从背包里消失了。")
     await context.send("\n".join(lines))
-    await add_state(
+    await set_state(
         group_id,
         user_id,
-        state=ItemState(
-            key=_STATE_KEY,
-            item_id=_ITEM_ID,
-            data={"names": name_variants(user_name), _MIMIC_KEY: target_name},
-        ),
+        _MIMIC_STATE,
+        NameOverrideData(names=name_variants(user_name), replacement=target_name),
         duration_seconds=_DURATION_SECONDS,
     )
 
@@ -173,7 +158,8 @@ async def _consume(context: ItemUseContext) -> bool:
         return False
     group_id = context.group_id
     user_id = context.user_id
-    layers = _layers_of(await get_state(group_id, user_id, _FACTOR_STATE_KEY))
+    factor = await get_state(group_id, user_id, FACTOR_STATE)
+    layers = factor.data.layers if factor is not None else 0
     remaining = await remaining_durabilities(group_id, user_id, _ITEM_ID)
     used = _DURABILITY_TOTAL - remaining[0] if remaining else _DURABILITY_TOTAL
     if used <= layers // _FACTOR_LAYERS_PER_USE:
@@ -191,7 +177,7 @@ _BEHAVIOR = replace(_DURABILITY_BEHAVIOR, consume=_consume)
 
 # 群消息中的称呼改写：持有“模仿”状态时以状态记录的模仿对象名称称呼；
 # 与「改名」「区」「龙」等状态同时生效时按品质决定优先级（见 core/naming.py）
-add_name_rule(_STATE_KEY, _mimic_of, priority=Quality.GREEN)
+add_name_rule(_MIMIC_STATE, priority=Quality.GREEN)
 
 
 # 复合型：可选型（使用指令 @ 模仿对象）
@@ -212,7 +198,6 @@ register_item(
         note="囚徒编号664宝生玛格，拥有【模仿】的魔法",
         durability=f"{_DURABILITY_TOTAL}/{_DURABILITY_TOTAL}",
         accepts_args=True,
-        labels=((_STATE_KEY, _STATE_NAME),),
         behavior=_BEHAVIOR,
     )
 )

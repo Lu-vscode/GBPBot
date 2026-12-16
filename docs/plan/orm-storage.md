@@ -8,6 +8,9 @@
 > （见 `docs/plan/item.md` §3）：文中 `duel/_models.py` → `duel/models.py`，
 > `item/_models.py` → `item/storage/models.py`，`item/_store.py` → `item/storage/`，
 > `item/_framework.py` → `item/core/`；测试脚本目录此后亦由 `tests/items/` 更名为 `tests/item/`。
+> 道具状态系统另已重构（`gbp_item_state` 主键改为 `(group_id, user_id, state_id, slot)`，
+> 删除 `item_id` 列并新增 `data_version` / `created_at` / `updated_at`，见
+> `docs/plan/item-state.md` 与迁移 revision `7f3c1a9d2b6e_refactor_item_states.py`）。
 
 ## 1. 背景与目标
 

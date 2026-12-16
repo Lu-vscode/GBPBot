@@ -3,8 +3,9 @@
 库存中的每件道具代表一个副本，未使用过的副本是"全新"的，可用于交换与
 合成。使用一件道具时不扣减库存数量，而是优先对已耗损副本扣 1 点耐久
 （耐久归零时该副本从库存移除）；没有耗损副本时把一件全新副本记为"耗损
-中"，其剩余耐久保存在该成员的持久状态 `<道具编号>.durability` 中（附加
-数据 remaining 为各副本剩余耐久列表，按开始耗损的先后排列）。
+中"，其剩余耐久保存在该成员的持久状态 `<道具编号>.durability` 中（状态
+数据 DurabilityData 的 remaining 字段为各副本剩余耐久列表，按开始耗损的
+先后排列）。该状态声明由 register_item 对耐久型行为块自动注册。
 
 道具模块提供总耐久（与展示用总耐久）、校验与效果即可获得完整行为块：
 
@@ -21,25 +22,27 @@
 
 from collections.abc import Awaitable, Callable
 from functools import partial
+from typing import cast
 
 from nonebot import logger
 
 from src.plugins.item.core.context import ItemUseContext
 from src.plugins.item.core.definition import ItemBehavior
 from src.plugins.item.core.inventory import get_item_count, remove_item
-from src.plugins.item.core.states import add_state, get_state, remove_state
-from src.plugins.item.storage.states import ItemState
+from src.plugins.item.core.state_defs import DurabilityData
+from src.plugins.item.core.state_spec import StateSpec, get_state_spec
+from src.plugins.item.core.states import get_state, remove_state, set_state
 
-# 耗损状态的键后缀：道具的耗损状态键统一为 "<道具编号>.durability"
+# 耐久状态键的后缀：道具的耗损状态 ID 统一为 "<道具编号>.durability"
 _STATE_KEY_SUFFIX = ".durability"
 
-# 状态附加数据中保存副本剩余耐久列表的键
-_INSTANCES_KEY = "remaining"
 
-
-def _state_key(item_id: str) -> str:
-    """返回道具的耗损状态键（约定：<道具编号>.durability）。"""
-    return f"{item_id}{_STATE_KEY_SUFFIX}"
+def _durability_spec(item_id: str) -> StateSpec[DurabilityData] | None:
+    """返回道具的耐久状态声明；非耐久型道具（未注册）返回 None。"""
+    spec = get_state_spec(f"{item_id}{_STATE_KEY_SUFFIX}")
+    if spec is None or spec.data_model is not DurabilityData:
+        return None
+    return cast("StateSpec[DurabilityData]", spec)
 
 
 async def remaining_durabilities(
@@ -49,18 +52,15 @@ async def remaining_durabilities(
 
     全新（未使用过）的副本不在列表中；列表中的每一项为某个副本扣除
     使用次数后的剩余耐久（1~总耐久-1），按开始耗损的先后排列。
+    非耐久型道具没有耐久状态，返回空列表。
     """
-    state = await get_state(group_id, user_id, _state_key(item_id))
+    spec = _durability_spec(item_id)
+    if spec is None:
+        return []
+    state = await get_state(group_id, user_id, spec)
     if state is None:
         return []
-    raw = state.data.get(_INSTANCES_KEY)
-    if not isinstance(raw, list):
-        return []
-    return [
-        value
-        for value in raw
-        if isinstance(value, int) and not isinstance(value, bool) and value > 0
-    ]
+    return list(state.data.remaining)
 
 
 async def _store(
@@ -71,18 +71,22 @@ async def _store(
     values: list[int],
 ) -> None:
     """保存耗损中的副本耐久列表；列表为空时移除状态。"""
-    if values:
-        await add_state(
-            group_id,
-            user_id,
-            state=ItemState(
-                key=_state_key(item_id),
-                item_id=item_id,
-                data={_INSTANCES_KEY: [int(value) for value in values]},
-            ),
+    spec = _durability_spec(item_id)
+    if spec is None:
+        logger.error(
+            f"道具 {item_id} 未注册耐久状态，无法保存耗损记录"
+            f"（群 {group_id}，成员 {user_id}）"
         )
         return
-    await remove_state(group_id, user_id, _state_key(item_id))
+    if values:
+        await set_state(
+            group_id,
+            user_id,
+            spec,
+            DurabilityData(remaining=[int(value) for value in values]),
+        )
+        return
+    await remove_state(group_id, user_id, spec)
 
 
 async def _consume(context: ItemUseContext, *, total: int) -> bool:
@@ -156,8 +160,8 @@ async def move_damaged_instance(
     """把一件耗损中的副本从一名成员转移给另一名成员，返回其剩余耐久。
 
     取最早开始耗损的副本（即详情中显示的那一件）；来源成员没有耗损
-    副本时不作修改并返回 None（此时转移的是全新副本）。调用方应在完成
-    库存转移后调用；接收方的耗损记录追加在其列表末尾。
+    副本（或道具非耐久型）时不作修改并返回 None（此时转移的是全新副本）。
+    调用方应在完成库存转移后调用；接收方的耗损记录追加在其列表末尾。
     """
     values = await remaining_durabilities(group_id, from_user, item_id)
     if not values:
@@ -207,7 +211,8 @@ def durable_behavior(
 
     check / use 为道具自身的校验与效果（不提供时按框架默认：校验通过、
     无使用效果）。行为块不含具体道具（按使用上下文或查看的道具编号定位
-    耐久状态），因此同组道具可共用一个实例。
+    耐久状态），因此同组道具可共用一个实例；行为块的 durable 标记由
+    register_item 用来自动注册该道具的耐久状态声明。
 
     总耐久须为正整数（< 1 视为开发错误并抛出 ValueError，由 items 加载器
     记录 warning 并忽略该道具）。
@@ -223,4 +228,5 @@ def durable_behavior(
         durability_text=partial(
             _durability_text, total=total, display_total=display_total
         ),
+        durable=True,
     )

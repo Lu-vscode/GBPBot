@@ -1,7 +1,8 @@
 """道具「+1」（编号 411）：蓝色稀有、永久型。
 
 使用后获得 1 层永久状态「+1」：每持有 1 层，每日签到获得的决斗分数
-额外 +1（层数登记在状态附加数据中，永久有效、不因时间流逝而减少）。
+额外 +1（层数登记在状态数据的 LayersData 中，永久有效、不因时间流逝
+而减少）。
 
 签到分数加成经跨插件服务提供给签到插件（见 _shared/services/ 的
 SignScoreBonusService）：本模块只负责按状态层数登记加成提供者，签到
@@ -12,41 +13,39 @@ from src.plugins.item.core import (
     ItemBehavior,
     ItemDefinition,
     ItemKind,
-    ItemState,
     ItemUseContext,
+    LayersData,
     Quality,
-    add_state,
+    StateSpec,
     get_state,
     register_item,
+    register_state,
     set_sign_bonus_provider,
+    set_state,
 )
 
-# 道具编号与状态键
+# 道具编号与状态 ID
 _ITEM_ID = "411"
-_STATE_KEY = f"{_ITEM_ID}.plus_one"
 
-# 状态附加数据中的层数字段
-_LAYERS_KEY = "layers"
-
-
-def _layers_of(state: ItemState | None) -> int:
-    """返回「+1」状态的层数（状态不存在或数据异常时视为 0 层）。"""
-    if state is None:
-        return 0
-    value = state.data.get(_LAYERS_KEY)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return 0
-    return value
+_PLUS_ONE_STATE: StateSpec[LayersData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.plus_one",
+        item_id=_ITEM_ID,
+        label="+1",
+        data_model=LayersData,
+    )
+)
 
 
 async def _handle_use(context: ItemUseContext) -> None:
     """使用效果：获得 1 层永久状态「+1」并发送提示。"""
-    state = await get_state(context.group_id, context.user_id, _STATE_KEY)
-    layers = _layers_of(state) + 1
-    await add_state(
+    state = await get_state(context.group_id, context.user_id, _PLUS_ONE_STATE)
+    layers = (state.data.layers if state is not None else 0) + 1
+    await set_state(
         context.group_id,
         context.user_id,
-        state=ItemState(key=_STATE_KEY, item_id=_ITEM_ID, data={_LAYERS_KEY: layers}),
+        _PLUS_ONE_STATE,
+        LayersData(layers=layers),
     )
     if state is None:
         await context.send(
@@ -64,7 +63,8 @@ async def _handle_use(context: ItemUseContext) -> None:
 
 async def _sign_bonus(group_id: int, user_id: int) -> int:
     """签到分数加成：每层「+1」为签到获得的决斗分数+1。"""
-    return _layers_of(await get_state(group_id, user_id, _STATE_KEY))
+    state = await get_state(group_id, user_id, _PLUS_ONE_STATE)
+    return state.data.layers if state is not None else 0
 
 
 set_sign_bonus_provider(_ITEM_ID, _sign_bonus)
@@ -78,7 +78,6 @@ register_item(
         description="永久+1",
         effect="使用后获得1层永久状态“+1”：每日签到获得的决斗分数+[层数]。",
         note="等我启动",
-        labels=((_STATE_KEY, "+1"),),
         behavior=ItemBehavior(
             use=_handle_use,
         ),

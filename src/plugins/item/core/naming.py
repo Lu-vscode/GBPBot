@@ -1,10 +1,11 @@
 """状态驱动的群昵称改写：让 Bot 群消息中的成员称呼按状态替换。
 
-道具模块在导入期声明“哪个状态键让持有者的显示名换成什么”（见
-add_name_rule），本模块经 Bot.on_calling_api 钩子改写发往群聊的文本
-（send_msg / send_group_msg / send_group_forward_msg）。候选显示名在
-登记状态时快照保存于状态附加数据的 names 字段（见 name_variants），
-状态持续期间成员修改群昵称属于未覆盖的边界情况。
+道具模块在导入期声明“哪个状态让持有者的显示名换成什么”（见
+add_name_rule，传入称呼类状态的 StateSpec，数据模型为 NameOverrideData）：
+规则保存状态声明而非字符串状态键，候选显示名与替换称呼都取自强类型状态
+数据（names 与 replacement 字段；候选名在登记状态时用 name_variants 快照
+保存）。本模块经 Bot.on_calling_api 钩子改写发往群聊的文本
+（send_msg / send_group_msg / send_group_forward_msg）。
 
 多个规则同时命中时按优先级决定称呼：高优先级的替换覆盖低优先级的同一条
 文案，同优先级按注册顺序（与诅咒拦截器一致，道具模块一般传入自身品质）。
@@ -14,7 +15,6 @@ add_name_rule），本模块经 Bot.on_calling_api 钩子改写发往群聊的�
 
 import re
 import time
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,12 +23,9 @@ from nonebot.adapters.onebot.v11 import Bot, Message, MessageSegment
 
 from src.plugins._shared.onebot import truncate_name
 from src.plugins.item.core.definition import Quality
-from src.plugins.item.core.registry import state_version
-from src.plugins.item.core.states import list_state_holders
-from src.plugins.item.storage.states import ItemState
-
-NAMES_KEY = "names"
-"""状态附加数据中保存候选显示名列表的键（由 name_variants 生成）。"""
+from src.plugins.item.core.state_defs import NameOverrideData
+from src.plugins.item.core.state_spec import StateSpec, state_version
+from src.plugins.item.core.states import list_holders
 
 # 需要按状态改写文本的发送接口：群消息与群合并转发；
 # 私聊消息不涉及群昵称，无需处理
@@ -36,9 +33,6 @@ _REWRITE_APIS = frozenset({"send_msg", "send_group_msg", "send_group_forward_msg
 
 # 缓存条目上限：群数很多时整体清空重建，避免无限增长
 _GROUP_CACHE_LIMIT = 256
-
-NameResolver = Callable[[ItemState], str | None]
-"""由一条状态得出替换文案；返回 None 或空字符串表示不改写称呼。"""
 
 
 def name_variants(name: str) -> list[str]:
@@ -55,10 +49,9 @@ def name_variants(name: str) -> list[str]:
 
 @dataclass(frozen=True)
 class _NameRule:
-    """一条称呼改写规则：状态键、替换文案（固定或按状态计算）与优先级。"""
+    """一条称呼改写规则：状态声明与优先级（替换文案取状态数据的 replacement）。"""
 
-    state_key: str
-    replacement: str | NameResolver
+    spec: StateSpec[NameOverrideData]
     priority: int
 
 
@@ -67,20 +60,20 @@ _name_rules: list[_NameRule] = []
 
 
 def add_name_rule(
-    state_key: str, replacement: str | NameResolver, *, priority: int = Quality.GRAY
+    spec: StateSpec[NameOverrideData], *, priority: int = Quality.GRAY
 ) -> None:
-    """注册一条称呼改写规则（同一状态键以最后一次注册为准）。
+    """注册一条称呼改写规则（同一状态 ID 以最后一次注册为准）。
 
-    replacement 为固定文案或由状态计算文案的函数（如从附加数据取新
-    名称）；priority 数值越大越优先（同优先级按注册顺序），与诅咒拦截器
-    的语义一致，道具模块一般传入自身道具的品质。同一状态键只应由产生
-    该状态的道具声明；重复注册（如测试中重导道具模块）覆盖旧规则，
-    保证导入结果确定。
+    规则引用的状态声明须使用 NameOverrideData 数据模型：持有者姓名候选取自
+    `names`，替换文案取自 `replacement`（空字符串表示不改写）。priority 数值
+    越大越优先（同优先级按注册顺序），与诅咒拦截器的语义一致，道具模块
+    一般传入自身品质。同一状态只应由产生该状态的道具声明；重复注册（如测试
+    中重导道具模块）覆盖旧规则，保证导入结果确定。
     """
-    rule = _NameRule(state_key, replacement, priority)
+    rule = _NameRule(spec, priority)
     replaced = False
     for index, existing in enumerate(_name_rules):
-        if existing.state_key == state_key:
+        if existing.spec.key == spec.key:
             _name_rules[index] = rule
             replaced = True
             break
@@ -88,13 +81,6 @@ def add_name_rule(
         _name_rules.append(rule)
     # sort 稳定：同优先级保持注册顺序；收集时后出现的高优先级规则覆盖前者
     _name_rules.sort(key=lambda rule: rule.priority)
-
-
-def _resolve(rule: _NameRule, state: ItemState) -> str | None:
-    """返回规则对一条状态的替换文案（固定文案或按其计算）。"""
-    if isinstance(rule.replacement, str):
-        return rule.replacement
-    return rule.replacement(state)
 
 
 @dataclass(frozen=True)
@@ -138,17 +124,14 @@ async def _collect_group_names(group_id: int) -> tuple[dict[str, str], float]:
     replacements: dict[str, str] = {}
     deadline = float("inf")
     for rule in _name_rules:
-        for _, state in await list_state_holders(group_id, rule.state_key):
+        for _, state in await list_holders(group_id, rule.spec):
             if state.expires_at is not None:
                 deadline = min(deadline, state.expires_at)
-            replacement = _resolve(rule, state)
+            replacement = state.data.replacement
             if not replacement:
                 continue
-            raw = state.data.get(NAMES_KEY)
-            if not isinstance(raw, list):
-                continue
-            for name in raw:
-                if isinstance(name, str) and name:
+            for name in state.data.names:
+                if name:
                     replacements[name] = replacement
     return replacements, deadline
 
@@ -158,8 +141,7 @@ async def _group_rewriter(group_id: int) -> _GroupRewriter | None:
 
     结果按状态变更序号与最早过期时刻缓存：状态未变化且没有状态过期
     时直接复用上次的快照，发送热路径不再遍历群内全部成员状态。
-    状态新增/移除/清理后序号变化（见 core/registry.py 的 state_version），
-    缓存自动失效重建。
+    状态新增/更新/移除/清理后序号变化（见 state_version），缓存自动失效重建。
     """
     now = time.time()
     version = state_version()

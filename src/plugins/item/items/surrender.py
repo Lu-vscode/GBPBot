@@ -31,19 +31,29 @@ from src.plugins.item.core import (
     ItemBehavior,
     ItemDefinition,
     ItemKind,
-    ItemState,
     ItemUseContext,
     Quality,
+    StateData,
+    StateSpec,
     add_item,
-    add_state,
     get_state,
     register_item,
+    register_state,
+    set_state,
 )
 
-# 道具编号、状态键与状态持续时长（秒）：1 天
+# 道具编号与状态持续时长（秒）：1 天
 _ITEM_ID = "128"
-_STATE_KEY = f"{_ITEM_ID}.cowardice"
 _DURATION_SECONDS = 86400.0
+
+_COWARDICE_STATE: StateSpec[StateData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.cowardice",
+        item_id=_ITEM_ID,
+        label="怯战",
+        data_model=StateData,
+    )
+)
 
 # 决斗状态、认输与事件服务（由决斗插件提供；core/scores.py 已 require("duel")
 # 保证服务已注册；服务缺失时本道具模块加载失败并被加载器忽略）
@@ -64,7 +74,7 @@ _BLOCK_ACCEPT = "你处于「怯战」状态，无法接受决斗（可以拒绝
 
 async def _has_state(group_id: int, user_id: int) -> bool:
     """判断成员是否持有有效的「怯战」状态（已过期等待清理的不计入）。"""
-    return await get_state(group_id, user_id, _STATE_KEY) is not None
+    return await get_state(group_id, user_id, _COWARDICE_STATE) is not None
 
 
 async def _on_duel_event(event: DuelEvent) -> None:
@@ -157,10 +167,11 @@ async def _handle_use(context: ItemUseContext) -> None:
         await context.send(_FORFEIT_FAILED)
         return
     # 结算成功后才登记「怯战」状态：结算失败时道具已退还，不留状态
-    await add_state(
+    await set_state(
         context.group_id,
         context.user_id,
-        state=ItemState(key=_STATE_KEY, item_id=_ITEM_ID),
+        _COWARDICE_STATE,
+        StateData(),
         duration_seconds=_DURATION_SECONDS,
     )
 
@@ -179,7 +190,6 @@ register_item(
         ),
         timing="决斗出拳阶段",
         note="识时务者为俊杰",
-        labels=((_STATE_KEY, "怯战"),),
         accepts_args=True,
         behavior=ItemBehavior(
             check=_can_use,

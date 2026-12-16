@@ -1,14 +1,17 @@
 """道具状态数据（表 gbp_item_state）的读取、校验与修改命令。
 
-数据由道具插件写入（对应 src/plugins/item/storage/models.py 的 ItemStateRow）：
-主键为 (群号, 成员 QQ 号, 状态键)，同键状态直接覆盖；`expires_at` 为
-NULL 表示永久，`data` 为道具模块自定义的 JSON 附加数据。本模块直接
-读写数据库，不导入插件代码；插件侧表结构变更时必须同步维护本模块的
-表名与列名。
+数据由道具插件写入（对应 src/plugins/item/storage/models.py 的 ItemStateRow，
+状态声明见 src/plugins/item/core/state_spec.py）：主键为
+(群号, 成员 QQ 号, 状态 ID, 槽位)，`state_id` 形如 "<三位道具编号>.<slug>"，
+`slot` 为多实例槽位（单例为空字符串），`expires_at` 为 NULL 表示永久，
+`data` 为状态数据模型的 JSON 文本，`data_version` 为数据模型版本（当前恒为 1），
+`created_at` / `updated_at` 为 Unix 时间戳。本模块直接读写数据库，不导入
+插件代码；插件侧表结构变更时必须同步维护本模块的表名与列名。
 """
 
 import argparse
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Callable
@@ -23,13 +26,17 @@ LABEL = "道具状态数据"
 # 状态附加数据在展示时的最大长度（超出部分截断）
 _DATA_PREVIEW_LIMIT = 120
 
+# 状态 ID 形状：三位道具编号 + 点 + 小写英文/数字/下划线 slug
+_STATE_ID_PATTERN = re.compile(r"^\d{3}\.[a-z][a-z0-9_]*$")
 
-def validate(conn: sqlite3.Connection) -> list[str]:
+
+def validate(conn: sqlite3.Connection) -> list[str]:  # noqa: C901
     """校验表内记录，返回问题列表（均为需要人工修正的异常数据）。"""
     issues: list[str] = []
     rows = conn.execute(
-        f"SELECT group_id, user_id, state_key, item_id, expires_at, data FROM {TABLE}"
-        " ORDER BY group_id, user_id, state_key"
+        f"SELECT group_id, user_id, state_id, slot, expires_at, data,"
+        f" data_version, created_at, updated_at FROM {TABLE}"
+        " ORDER BY group_id, user_id, state_id, slot"
     ).fetchall()
     for row in rows:
         group_id, user_id = row["group_id"], row["user_id"]
@@ -39,19 +46,33 @@ def validate(conn: sqlite3.Connection) -> list[str]:
         if group_id <= 0 or user_id <= 0:
             issues.append(f"群号/QQ 号无效：{group_id} / {user_id}")
             continue
-        key = row["state_key"]
-        if not isinstance(key, str) or not key:
-            issues.append(f"群 {group_id} 成员 {user_id} 的状态键无效：{key!r}")
+        state_id = row["state_id"]
+        if not isinstance(state_id, str) or not _STATE_ID_PATTERN.fullmatch(state_id):
+            issues.append(f"群 {group_id} 成员 {user_id} 的状态 ID 无效：{state_id!r}")
             continue
-        if not isinstance(row["item_id"], str):
-            issues.append(f"状态 {key} 的道具编号不是字符串：{row['item_id']!r}")
+        slot = row["slot"]
+        if not isinstance(slot, str):
+            issues.append(f"状态 {state_id} 的槽位不是字符串：{slot!r}")
         expires_at = row["expires_at"]
         if expires_at is not None and (
             isinstance(expires_at, bool) or not isinstance(expires_at, (int, float))
         ):
-            issues.append(f"状态 {key} 的过期时间无效：{expires_at!r}")
+            issues.append(f"状态 {state_id} 的过期时间无效：{expires_at!r}")
         if _load_data(row["data"]) is None:
-            issues.append(f"状态 {key} 的附加数据不是合法的 JSON 对象：{row['data']!r}")
+            issues.append(
+                f"状态 {state_id} 的附加数据不是合法的 JSON 对象：{row['data']!r}"
+            )
+        data_version = row["data_version"]
+        if (
+            isinstance(data_version, bool)
+            or not isinstance(data_version, int)
+            or data_version < 1
+        ):
+            issues.append(f"状态 {state_id} 的数据版本无效：{data_version!r}")
+        for label, column in (("创建时间", "created_at"), ("更新时间", "updated_at")):
+            value = row[column]
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                issues.append(f"状态 {state_id} 的{label}无效：{value!r}")
     return issues
 
 
@@ -101,7 +122,7 @@ def _format_expiry(expires_at: float | None) -> str:
 
 
 def _entry_text(row: sqlite3.Row) -> str:
-    """状态条目的展示文本。"""
+    """状态条目的展示文本（多实例状态附槽位）。"""
     extra = json.dumps(
         _load_data(row["data"]) or {}, ensure_ascii=False, sort_keys=True
     )
@@ -109,10 +130,9 @@ def _entry_text(row: sqlite3.Row) -> str:
         extra = extra[: _DATA_PREVIEW_LIMIT - 3] + "..."
     expires_at = row["expires_at"]
     expiry = None if expires_at is None else float(expires_at)
-    return (
-        f"{row['state_key']}（道具 {row['item_id']}，"
-        f"到期 {_format_expiry(expiry)}，数据 {extra}）"
-    )
+    slot = row["slot"]
+    state = f"{row['state_id']}[{slot}]" if slot else row["state_id"]
+    return f"{state}（到期 {_format_expiry(expiry)}，数据 {extra}）"
 
 
 def _execute(
@@ -141,7 +161,7 @@ def run_list(ctx: _pipeline.Context, args: argparse.Namespace) -> int:
     statement = f"SELECT * FROM {TABLE}"
     if where:
         statement += " WHERE " + " AND ".join(where)
-    statement += " ORDER BY group_id, user_id, state_key"
+    statement += " ORDER BY group_id, user_id, state_id, slot"
     conn = _connect(ctx)
     try:
         rows = conn.execute(statement, params).fetchall()

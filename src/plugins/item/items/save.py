@@ -1,9 +1,9 @@
 """道具「储蓄罐」（编号 184）：绿色精良、Buff型。
 
-使用后获得持续 1 天的“储蓄”状态（储蓄分数初始为 0，登记在状态附加数据
-中）：决斗获胜结算完成后储蓄分数增加该场决斗的点数；决斗平局不变化；
-决斗失败结算完成后决斗分数减少“储蓄分数”并失去“储蓄”状态。使用
-/item.184.draw 取出储蓄：决斗分数增加“储蓄分数”并失去“储蓄”状态。
+使用后获得持续 1 天的“储蓄”状态（储蓄分数初始为 0，登记在状态数据
+SaveData 中）：决斗获胜结算完成后储蓄分数增加该场决斗的点数；决斗平局
+不变化；决斗失败结算完成后决斗分数减少“储蓄分数”并失去“储蓄”状态。
+使用 /item.184.draw 取出储蓄：决斗分数增加“储蓄分数”并失去“储蓄”状态。
 
 决斗胜平负与点数按 settled 事件中的最终结算结果判定（含其它道具改写后
 的胜负与点数）；结算被道具接管（事件的 claimed）时默认的分数结算没有
@@ -16,6 +16,7 @@
 from nonebot import get_bots, logger, on_command
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
 from nonebot.rule import is_type
+from pydantic import Field
 
 from src.plugins._shared.onebot import send_group_text, sender_display_name
 from src.plugins._shared.services import (
@@ -25,42 +26,47 @@ from src.plugins._shared.services import (
     require_service,
 )
 from src.plugins.item.core import (
+    KEEP_EXPIRY,
     ItemBehavior,
     ItemDefinition,
     ItemKind,
-    ItemState,
     ItemUseContext,
     Quality,
-    add_state,
+    StateData,
+    StateSpec,
     add_user_score,
     get_state,
     get_user_score,
     register_item,
+    register_state,
     remove_state,
-    set_state_data,
+    set_state,
+    update_state,
 )
 
-# 道具编号、状态键与状态持续时长（秒）：1 天
+# 道具编号与状态持续时长（秒）：1 天
 _ITEM_ID = "184"
-_STATE_KEY = f"{_ITEM_ID}.save"
 _DURATION_SECONDS = 86400.0
-
-# 状态附加数据中的储蓄分数字段
-_SCORE_KEY = "score"
 
 # 决斗事件服务（由决斗插件提供；core/scores.py 已 require("duel")
 # 保证服务已注册；服务缺失时本道具模块加载失败并被加载器忽略）
 _event_service = require_service(DuelEventService)
 
 
-def _savings_of(state: ItemState | None) -> int:
-    """返回状态的储蓄分数（状态不存在或数据异常时视为 0）。"""
-    if state is None:
-        return 0
-    value = state.data.get(_SCORE_KEY)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return 0
-    return value
+class SaveData(StateData):
+    """“储蓄”状态的数据：当前储蓄分数（非负整数）。"""
+
+    score: int = Field(default=0, ge=0)
+
+
+_SAVE_STATE: StateSpec[SaveData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.save",
+        item_id=_ITEM_ID,
+        label="储蓄",
+        data_model=SaveData,
+    )
+)
 
 
 async def _handle_use(context: ItemUseContext) -> None:
@@ -69,12 +75,13 @@ async def _handle_use(context: ItemUseContext) -> None:
     已有“储蓄”状态时只刷新持续时间，储蓄分数保持不变（状态过期后
     由定时清理静默丢弃，此时重新使用等同于首次使用）。
     """
-    existing = await get_state(context.group_id, context.user_id, _STATE_KEY)
-    savings = _savings_of(existing)
-    await add_state(
+    existing = await get_state(context.group_id, context.user_id, _SAVE_STATE)
+    savings = existing.data.score if existing is not None else 0
+    await set_state(
         context.group_id,
         context.user_id,
-        state=ItemState(key=_STATE_KEY, item_id=_ITEM_ID, data={_SCORE_KEY: savings}),
+        _SAVE_STATE,
+        SaveData(score=savings),
         duration_seconds=_DURATION_SECONDS,
     )
     if existing is None:
@@ -90,15 +97,19 @@ async def _handle_use(context: ItemUseContext) -> None:
     )
 
 
-async def _add_savings(
-    group_id: int, user_id: int, state: ItemState, amount: int
-) -> int:
-    """把本场决斗的点数存入储蓄分数并落盘（不刷新状态时长），返回新储蓄分数。"""
-    savings = _savings_of(state) + amount
-    await set_state_data(
-        group_id, user_id, _STATE_KEY, {**state.data, _SCORE_KEY: savings}
+async def _add_savings(group_id: int, user_id: int, amount: int) -> int | None:
+    """把本场决斗的点数存入储蓄分数并落盘（不刷新状态时长），返回新储蓄分数。
+
+    状态不存在或已过期时返回 None（不写入）。使用原子读-改-写保留原过期时刻。
+    """
+    updated = await update_state(
+        group_id,
+        user_id,
+        _SAVE_STATE,
+        lambda data: SaveData(score=data.score + amount),
+        duration_seconds=KEEP_EXPIRY,
     )
-    return savings
+    return None if updated is None else updated.data.score
 
 
 async def _apply_score_change(
@@ -133,13 +144,11 @@ async def _settle_winner(event: DuelEvent) -> None:
     if event.winner_id is None:
         # 不可达：非平局事件的胜负双方均由决斗流程填好
         return
-    state = await get_state(event.group_id, event.winner_id, _STATE_KEY)
-    if state is None:
-        return
     name = event.winner_name or f"QQ {event.winner_id}"
-    savings = await _add_savings(
-        event.group_id, event.winner_id, state, event.multiplier
-    )
+    savings = await _add_savings(event.group_id, event.winner_id, event.multiplier)
+    if savings is None:
+        # 未持有有效的“储蓄”状态
+        return
     await _send_duel_text(
         event,
         f"{name} 决斗获胜，往储蓄罐里存了 {event.multiplier}，储蓄分数为 {savings}。",
@@ -151,14 +160,14 @@ async def _settle_loser(event: DuelEvent) -> None:
     if event.loser_id is None:
         # 不可达：非平局事件的胜负双方均由决斗流程填好
         return
-    state = await get_state(event.group_id, event.loser_id, _STATE_KEY)
+    state = await get_state(event.group_id, event.loser_id, _SAVE_STATE)
     if state is None:
         return
     name = event.loser_name or f"QQ {event.loser_id}"
-    savings = _savings_of(state)
+    savings = state.data.score
     # 同步段：扣除分数并失去状态，再发送结算消息
     deducted = await _apply_score_change(event.group_id, event.loser_id, name, -savings)
-    await remove_state(event.group_id, event.loser_id, _STATE_KEY)
+    await remove_state(event.group_id, event.loser_id, _SAVE_STATE)
     if deducted:
         detail = f"决斗分数 -{deducted}"
     elif savings:
@@ -194,15 +203,15 @@ async def handle_item_draw(bot: Bot, event: GroupMessageEvent) -> None:
 
     仅限持有“储蓄”状态的成员使用，其它成员使用时静默失败。
     """
-    state = await get_state(event.group_id, event.user_id, _STATE_KEY)
+    state = await get_state(event.group_id, event.user_id, _SAVE_STATE)
     if state is None:
         # 不具有“储蓄”状态：静默失败
         return
     name = sender_display_name(event)
-    savings = _savings_of(state)
+    savings = state.data.score
     # 同步段：结算分数并移除状态
     gained = await _apply_score_change(event.group_id, event.user_id, name, savings)
-    await remove_state(event.group_id, event.user_id, _STATE_KEY)
+    await remove_state(event.group_id, event.user_id, _SAVE_STATE)
     if gained:
         detail = f"决斗分数 +{gained}"
     elif savings:
@@ -233,7 +242,6 @@ register_item(
             "并失去“储蓄”状态。"
         ),
         note="真的是在“储蓄”吗？",
-        labels=((_STATE_KEY, "储蓄"),),
         behavior=ItemBehavior(
             use=_handle_use,
         ),

@@ -13,8 +13,8 @@
 n+1 层；否则清空自己的状态，自己的决斗分数减少 100(n+1)。倒计时归零时
 自己的决斗分数减少 100n 并清空状态。
 
-两个状态（状态键 924.bubble、925.hot_potato）均为同键覆盖：层数累加并重置
-倒计时；到期结算与提示登记在过期状态被清理时完成。
+两个状态（状态 ID 924.bubble、925.hot_potato）均为同键覆盖：层数累加并重置
+倒计时；到期结算与提示登记在过期状态被清理时由状态声明的到期回调完成。
 
 到期提示不在到期时立即发出：先在队列保留 10 分钟，期间机器人向同群
 发送其它消息时在其后延迟 1 秒跟随发出，未能跟随则静默丢弃（与决斗
@@ -47,25 +47,27 @@ from src.plugins.item.core import (
     ItemBehavior,
     ItemDefinition,
     ItemKind,
-    ItemState,
-    ItemStateExpireContext,
     ItemUseContext,
+    LayersData,
     Quality,
+    StateExpireContext,
+    StateSpec,
     add_item,
-    add_state,
     add_user_score,
     get_state,
     get_user_score,
     group_lock,
     register_item,
+    register_state,
     remove_state,
+    set_state,
 )
 
-# 道具编号与状态键
+# 道具编号与状态 ID
 _ITEM_ID = "924"
 _STATE_KEY = "924.bubble"
 
-# 烫手山芋的道具编号与状态键
+# 烫手山芋的道具编号与状态 ID
 _HOT_ITEM_ID = "925"
 _HOT_STATE_KEY = "925.hot_potato"
 
@@ -101,19 +103,15 @@ _USAGE = f"请 @ 一位群成员，用法：/item.use {_ITEM_ID} @群成员"
 _HOT_USAGE = f"请 @ 一位群成员，用法：/item.{_HOT_ITEM_ID}.throw @群成员"
 
 
-def _layers_of(state: ItemState | None) -> int:
-    """返回状态记录的层数（状态不存在或层数数据异常时视为 0 层）。"""
-    if state is None:
-        return 0
-    value = state.data.get("layers")
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        return 0
-    return value
+class BubbleData(LayersData):
+    """“泡沫”/“烫手山芋”状态的数据：叠加层数与登记时的成员显示名快照。"""
+
+    name: str
 
 
-def _state_name(data: dict[str, Any], user_id: int) -> str:
-    """从状态附加数据中取出成员显示名（缺失时回退为 QQ 号，并截断）。"""
-    raw = str(data.get("user_name") or "").strip()
+def _display_name(data: BubbleData, user_id: int) -> str:
+    """从状态数据中取出成员显示名（缺失时回退为 QQ 号，并截断）。"""
+    raw = data.name.strip()
     if not raw:
         return f"QQ {user_id}"
     return truncate_name(raw)
@@ -137,29 +135,27 @@ async def _handle_use(context: ItemUseContext) -> None:
     if target_id is None:
         # 不可达：can_use 已校验目标存在
         return
-    layers = _layers_of(await get_state(context.group_id, context.user_id, _STATE_KEY))
+    state = await get_state(context.group_id, context.user_id, _BUBBLE_STATE)
+    layers = state.data.layers if state is not None else 0
     target_name = await member_display_name(context.bot, context.group_id, target_id)
     gained = layers + 1
     score = gained * _SCORE_PER_LAYER
     # 同步段：判定并完成全部数据变更（状态、道具与分数），再发送播报
     if random.random() < _CHANCE_BASE ** (-layers):
-        await remove_state(context.group_id, context.user_id, _STATE_KEY)
+        await remove_state(context.group_id, context.user_id, _BUBBLE_STATE)
         await context.add_score(score)
-        target_layers = _layers_of(
-            await get_state(context.group_id, target_id, _STATE_KEY)
-        )
-        await add_state(
+        target_state = await get_state(context.group_id, target_id, _BUBBLE_STATE)
+        target_layers = target_state.data.layers if target_state is not None else 0
+        total_layers = target_layers + gained
+        await set_state(
             context.group_id,
             target_id,
-            state=ItemState(
-                key=_STATE_KEY,
-                item_id=_ITEM_ID,
-                data={"layers": target_layers + gained, "user_name": target_name},
-            ),
+            _BUBBLE_STATE,
+            BubbleData(layers=total_layers, name=target_name),
             duration_seconds=_STATE_SECONDS,
         )
         await add_item(context.group_id, target_id, _ITEM_ID)
-        total = f"（共 {target_layers + gained} 层）" if target_layers else ""
+        total = f"（共 {total_layers} 层）" if target_layers else ""
         await context.send(
             f"{context.user_name} 使用了 {context.item.label}，花传了出去。\n"
             f"{target_name} 一把接住：获得 {gained} 层“泡沫”{total}"
@@ -167,7 +163,7 @@ async def _handle_use(context: ItemUseContext) -> None:
             f"{context.user_name} 决斗分数 +{score}。"
         )
         return
-    await remove_state(context.group_id, context.user_id, _STATE_KEY)
+    await remove_state(context.group_id, context.user_id, _BUBBLE_STATE)
     await context.add_score(-score)
     await context.send(
         f"{context.user_name} 使用了 {context.item.label}，鼓声一停，花掉了。\n"
@@ -177,18 +173,14 @@ async def _handle_use(context: ItemUseContext) -> None:
 
 async def _handle_hot_potato_use(context: ItemUseContext) -> None:
     """使用效果（黑色诅咒自动使用）：获得 1 层“烫手山芋”并重置倒计时。"""
-    existing = _layers_of(
-        await get_state(context.group_id, context.user_id, _HOT_STATE_KEY)
-    )
+    state = await get_state(context.group_id, context.user_id, _HOT_POTATO_STATE)
+    existing = state.data.layers if state is not None else 0
     layers = existing + 1
-    await add_state(
+    await set_state(
         context.group_id,
         context.user_id,
-        state=ItemState(
-            key=_HOT_STATE_KEY,
-            item_id=_HOT_ITEM_ID,
-            data={"layers": layers, "user_name": context.user_name},
-        ),
+        _HOT_POTATO_STATE,
+        BubbleData(layers=layers, name=context.user_name),
         duration_seconds=_HOT_STATE_SECONDS,
     )
     if existing:
@@ -230,9 +222,8 @@ async def handle_hot_potato_throw(
     # 群锁：状态读取、判定与双方结算在同一段内完成，避免被同群其它
     # 道具操作插入（也与 /item.use 等指令互斥）
     async with group_lock(event.group_id):
-        layers = _layers_of(
-            await get_state(event.group_id, event.user_id, _HOT_STATE_KEY)
-        )
+        state = await get_state(event.group_id, event.user_id, _HOT_POTATO_STATE)
+        layers = state.data.layers if state is not None else 0
         if layers < 1:
             await send_group_text(
                 bot,
@@ -280,19 +271,15 @@ async def handle_hot_potato_throw(
         gained = layers + 1
         # 同步段：判定并完成状态与分数结算，再统一发送播报
         if random.random() < 1 / gained:
-            await remove_state(event.group_id, event.user_id, _HOT_STATE_KEY)
-            target_layers = _layers_of(
-                await get_state(event.group_id, target_id, _HOT_STATE_KEY)
-            )
+            await remove_state(event.group_id, event.user_id, _HOT_POTATO_STATE)
+            target_state = await get_state(event.group_id, target_id, _HOT_POTATO_STATE)
+            target_layers = target_state.data.layers if target_state is not None else 0
             total = target_layers + gained
-            await add_state(
+            await set_state(
                 event.group_id,
                 target_id,
-                state=ItemState(
-                    key=_HOT_STATE_KEY,
-                    item_id=_HOT_ITEM_ID,
-                    data={"layers": total, "user_name": target_name},
-                ),
+                _HOT_POTATO_STATE,
+                BubbleData(layers=total, name=target_name),
                 duration_seconds=_HOT_STATE_SECONDS,
             )
             suffix = f"（共 {total} 层）" if target_layers else ""
@@ -304,7 +291,7 @@ async def handle_hot_potato_throw(
             )
         else:
             penalty = gained * _HOT_PENALTY_PER_LAYER
-            await remove_state(event.group_id, event.user_id, _HOT_STATE_KEY)
+            await remove_state(event.group_id, event.user_id, _HOT_POTATO_STATE)
             await add_user_score(event.group_id, event.user_id, name, -penalty)
             text = (
                 f"{name} 想把“烫手山芋”丢给 {target_name}，却烫得缩了手。\n"
@@ -444,13 +431,14 @@ async def _handle_group_send(bot: BaseBot, api: str, data: dict[str, Any]) -> No
     _schedule_reminder_send(cast("Bot", bot), group_id)
 
 
-async def _handle_state_expire(context: ItemStateExpireContext) -> None:
+async def _handle_state_expire(context: StateExpireContext[BubbleData]) -> None:
     """状态到期回调：扣除分数并登记跟随发送的到期提示。"""
-    layers = _layers_of(context.state)
+    data = context.state.data
+    layers = data.layers
     if layers < 1:
         # 不可达：登记的“泡沫”状态层数至少为 1；数据异常时只做清理
         return
-    name = _state_name(context.state.data, context.user_id)
+    name = _display_name(data, context.user_id)
     score = layers * _SCORE_PER_LAYER
     await add_user_score(context.group_id, context.user_id, name, -score)
     defer_reminder(
@@ -461,13 +449,14 @@ async def _handle_state_expire(context: ItemStateExpireContext) -> None:
     )
 
 
-async def _handle_hot_potato_expire(context: ItemStateExpireContext) -> None:
+async def _handle_hot_potato_expire(context: StateExpireContext[BubbleData]) -> None:
     """状态到期回调：按层数扣除分数并登记跟随发送的到期提示。"""
-    layers = _layers_of(context.state)
+    data = context.state.data
+    layers = data.layers
     if layers < 1:
         # 不可达：登记的“烫手山芋”状态层数至少为 1；数据异常时只做清理
         return
-    name = _state_name(context.state.data, context.user_id)
+    name = _display_name(data, context.user_id)
     penalty = layers * _HOT_PENALTY_PER_LAYER
     await add_user_score(context.group_id, context.user_id, name, -penalty)
     defer_reminder(
@@ -477,6 +466,27 @@ async def _handle_hot_potato_expire(context: ItemStateExpireContext) -> None:
             f"决斗分数 -{penalty}。"
         ),
     )
+
+
+_BUBBLE_STATE: StateSpec[BubbleData] = register_state(
+    StateSpec(
+        key=_STATE_KEY,
+        item_id=_ITEM_ID,
+        label="泡沫",
+        data_model=BubbleData,
+        expire=_handle_state_expire,
+    )
+)
+
+_HOT_POTATO_STATE: StateSpec[BubbleData] = register_state(
+    StateSpec(
+        key=_HOT_STATE_KEY,
+        item_id=_HOT_ITEM_ID,
+        label="烫手山芋",
+        data_model=BubbleData,
+        expire=_handle_hot_potato_expire,
+    )
+)
 
 
 register_item(
@@ -501,11 +511,9 @@ register_item(
         ),
         note="只是童年小游戏而已",
         accepts_args=True,
-        labels=((_STATE_KEY, "泡沫"),),
         behavior=ItemBehavior(
             check=_can_use,
             use=_handle_use,
-            expire=_handle_state_expire,
         ),
     )
 )
@@ -528,10 +536,8 @@ register_item(
             "分数并清空“烫手山芋”状态。"
         ),
         note="快把它丢出去！",
-        labels=((_HOT_STATE_KEY, "烫手山芋"),),
         behavior=ItemBehavior(
             use=_handle_hot_potato_use,
-            expire=_handle_hot_potato_expire,
         ),
     )
 )

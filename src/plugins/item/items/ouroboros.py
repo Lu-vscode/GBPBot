@@ -30,21 +30,31 @@ from src.plugins.item.core import (
     ItemBehavior,
     ItemDefinition,
     ItemKind,
-    ItemState,
     ItemUseContext,
     Quality,
-    add_state,
+    StateData,
+    StateSpec,
     add_user_score,
     get_rank_entries,
     get_state,
     get_user_score,
     register_item,
+    register_state,
+    set_state,
 )
 
-# 道具编号、状态键与状态持续时长（秒）
+# 道具编号与状态持续时长（秒）
 _ITEM_ID = "314"
-_STATE_KEY = f"{_ITEM_ID}.ouroboros"
 _DURATION_SECONDS = 86400.0
+
+_OUROBOROS_STATE: StateSpec[StateData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.ouroboros",
+        item_id=_ITEM_ID,
+        label="衔尾蛇",
+        data_model=StateData,
+    )
+)
 
 # 决斗事件服务（由决斗插件提供；core/scores.py 已 require("duel")
 # 保证服务已注册；服务缺失时本道具模块加载失败并被加载器忽略）
@@ -53,10 +63,11 @@ _event_service = require_service(DuelEventService)
 
 async def _handle_use(context: ItemUseContext) -> None:
     """使用效果：登记持续 1 天的衔尾蛇状态并发送提示。"""
-    await add_state(
+    await set_state(
         context.group_id,
         context.user_id,
-        state=ItemState(key=_STATE_KEY, item_id=_ITEM_ID),
+        _OUROBOROS_STATE,
+        StateData(),
         duration_seconds=_DURATION_SECONDS,
     )
     await context.send(
@@ -106,7 +117,7 @@ async def _exchange_after_settled(
     未持有状态或没有可交换的成员时返回 None；否则交换双方分数并
     返回结算文案。
     """
-    if await get_state(group_id, user_id, _STATE_KEY) is None:
+    if await get_state(group_id, user_id, _OUROBOROS_STATE) is None:
         return None
     target = _find_exchange_target(
         await get_rank_entries(group_id), user_id, forward=forward
@@ -175,7 +186,6 @@ register_item(
             "胜利/失败后与最后一名/第一名交换分数。"
         ),
         note="周而复始，始而复终。",
-        labels=((_STATE_KEY, "衔尾蛇"),),
         behavior=ItemBehavior(
             use=_handle_use,
         ),

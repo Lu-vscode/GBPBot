@@ -27,14 +27,16 @@ from src.plugins.item.core import (
     ItemState,
     ItemUseContext,
     Quality,
-    add_state,
+    StateData,
+    StateSpec,
     get_state,
     register_item,
+    register_state,
+    set_state,
 )
 
-# 道具编号、状态键与状态持续时长（秒）：1 小时
+# 道具编号与状态持续时长（秒）：1 小时
 _ITEM_ID = "711"
-_STATE_KEY = f"{_ITEM_ID}.partition"
 _DURATION_SECONDS = 3600.0
 
 # 用法与错误提示文案
@@ -47,17 +49,26 @@ _TARGET_STATE = "对方已处于「隔断」状态。"
 _event_service = require_service(DuelEventService)
 
 
-def _state_target(state: ItemState) -> int | None:
-    """从状态附加数据中读取隔断对象的 QQ 号（缺失或无效时返回 None）。"""
-    value = state.data.get("target")
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value
+class PartitionData(StateData):
+    """「隔断」状态的数据：隔断对象的 QQ 号与显示名快照。"""
+
+    target_id: int
+    target_name: str
 
 
-def _state_target_name(state: ItemState, target_id: int) -> str:
-    """从状态附加数据中读取隔断对象的显示名（缺失时回退为 QQ 号，并截断）。"""
-    raw = str(state.data.get("target_name") or "").strip()
+_PARTITION_STATE: StateSpec[PartitionData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.partition",
+        item_id=_ITEM_ID,
+        label="隔断",
+        data_model=PartitionData,
+    )
+)
+
+
+def _target_name(state: ItemState[PartitionData], target_id: int) -> str:
+    """返回隔断对象的显示名（缺失时回退为 QQ 号，并截断）。"""
+    raw = state.data.target_name.strip()
     if not raw:
         return f"QQ {target_id}"
     return truncate_name(raw)
@@ -71,10 +82,10 @@ async def _can_use(context: ItemUseContext) -> str | None:
         return _USAGE
     if target_id in get_bot_list() or context.bot.self_id == str(target_id):
         return f"不能对机器人使用 {context.item.label}。"
-    if await get_state(context.group_id, context.user_id, _STATE_KEY) is not None:
+    if await get_state(context.group_id, context.user_id, _PARTITION_STATE) is not None:
         return _SELF_STATE
     if target_id != context.user_id and (
-        await get_state(context.group_id, target_id, _STATE_KEY) is not None
+        await get_state(context.group_id, target_id, _PARTITION_STATE) is not None
     ):
         return _TARGET_STATE
     return None
@@ -94,14 +105,11 @@ async def _handle_use(context: ItemUseContext) -> None:
         target_name = await member_display_name(
             context.bot, context.group_id, target_id
         )
-    await add_state(
+    await set_state(
         context.group_id,
         context.user_id,
-        state=ItemState(
-            key=_STATE_KEY,
-            item_id=_ITEM_ID,
-            data={"target": target_id, "target_name": target_name},
-        ),
+        _PARTITION_STATE,
+        PartitionData(target_id=target_id, target_name=target_name),
         duration_seconds=_DURATION_SECONDS,
     )
     if target_id == context.user_id:
@@ -111,14 +119,11 @@ async def _handle_use(context: ItemUseContext) -> None:
             "1 小时内，无法向任何人发起决斗，也不会被任何人发起决斗。"
         )
         return
-    await add_state(
+    await set_state(
         context.group_id,
         target_id,
-        state=ItemState(
-            key=_STATE_KEY,
-            item_id=_ITEM_ID,
-            data={"target": context.user_id, "target_name": context.user_name},
-        ),
+        _PARTITION_STATE,
+        PartitionData(target_id=context.user_id, target_name=context.user_name),
         duration_seconds=_DURATION_SECONDS,
     )
     await context.send(
@@ -128,26 +133,28 @@ async def _handle_use(context: ItemUseContext) -> None:
     )
 
 
-def _challenger_block_text(event: DuelEvent, state: ItemState) -> str | None:
+def _challenger_block_text(
+    event: DuelEvent, state: ItemState[PartitionData]
+) -> str | None:
     """发起者持有「隔断」状态时的阻断文案；状态指向本次目标时无阻断。"""
-    target = _state_target(state)
-    if target is None or target == event.opponent_id:
-        # 无目标数据（异常情况）视为无隔断，不影响决斗
+    target = state.data.target_id
+    if target == event.opponent_id:
         return None
     if target == event.challenger_id:
         return "你处于指向自己的「隔断」状态，无法发起决斗。"
-    return f"你处于「隔断」状态，只能向 {_state_target_name(state, target)} 发起决斗。"
+    return f"你处于「隔断」状态，只能向 {_target_name(state, target)} 发起决斗。"
 
 
-def _opponent_block_text(event: DuelEvent, state: ItemState) -> str | None:
+def _opponent_block_text(
+    event: DuelEvent, state: ItemState[PartitionData]
+) -> str | None:
     """被挑战者持有「隔断」状态时的阻断文案；状态指向发起者时无阻断。"""
-    target = _state_target(state)
-    if target is None or target == event.challenger_id:
-        # 无目标数据（异常情况）视为无隔断，不影响决斗
+    target = state.data.target_id
+    if target == event.challenger_id:
         return None
     if target == event.opponent_id:
         return f"{event.opponent_name} 处于指向自己的「隔断」状态，没人能向其发起决斗。"
-    name = _state_target_name(state, target)
+    name = _target_name(state, target)
     return f"{event.opponent_name} 处于「隔断」状态，只能被 {name} 发起决斗。"
 
 
@@ -158,12 +165,16 @@ async def _on_duel_event(event: DuelEvent) -> None:
     if event.kind is not DuelEventKind.CHALLENGE:
         return
     lines: list[str] = []
-    challenger_state = await get_state(event.group_id, event.challenger_id, _STATE_KEY)
+    challenger_state = await get_state(
+        event.group_id, event.challenger_id, _PARTITION_STATE
+    )
     if challenger_state is not None:
         text = _challenger_block_text(event, challenger_state)
         if text is not None:
             lines.append(text)
-    opponent_state = await get_state(event.group_id, event.opponent_id, _STATE_KEY)
+    opponent_state = await get_state(
+        event.group_id, event.opponent_id, _PARTITION_STATE
+    )
     if opponent_state is not None:
         text = _opponent_block_text(event, opponent_state)
         if text is not None:

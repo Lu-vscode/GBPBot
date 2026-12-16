@@ -19,20 +19,30 @@ from src.plugins._shared.services import (
 from src.plugins.item.core import (
     ItemBehavior,
     ItemDefinition,
-    ItemState,
     ItemUseContext,
     Quality,
-    add_state,
+    StateData,
+    StateSpec,
     get_state,
     register_item,
+    register_state,
+    set_state,
 )
 
-# 道具编号与状态键
+# 道具编号
 _ITEM_ID = "404"
-_STATE_KEY = f"{_ITEM_ID}.not_found"
 
 # 「404」状态的持续时长（秒）：12 小时
 _DURATION_SECONDS = 43200.0
+
+_NOT_FOUND_STATE: StateSpec[StateData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.not_found",
+        item_id=_ITEM_ID,
+        label="404",
+        data_model=StateData,
+    )
+)
 
 # 阻断决斗发起时发送的提示文案（自身发起与被发起时相同）
 _BLOCK_REASON = "404 Not Found"
@@ -44,7 +54,7 @@ _event_service = require_service(DuelEventService)
 
 async def _has_state(group_id: int, user_id: int) -> bool:
     """判断成员是否持有有效的「404」状态（已过期等待清理的不计入）。"""
-    return await get_state(group_id, user_id, _STATE_KEY) is not None
+    return await get_state(group_id, user_id, _NOT_FOUND_STATE) is not None
 
 
 async def _on_duel_event(event: DuelEvent) -> None:
@@ -67,10 +77,11 @@ async def _handle_use(context: ItemUseContext) -> None:
     先登记状态再发送提示：提示经发送排队期间状态已生效，期间发起的
     决斗也能被正常阻断。
     """
-    await add_state(
+    await set_state(
         context.group_id,
         context.user_id,
-        state=ItemState(key=_STATE_KEY, item_id=_ITEM_ID),
+        _NOT_FOUND_STATE,
+        StateData(),
         duration_seconds=_DURATION_SECONDS,
     )
     await context.send(
@@ -90,7 +101,6 @@ register_item(
         effect="使用后获得持续12小时的“404”状态，无法发起/被发起决斗。",
         timing="自动使用",
         note="404 Not Found",
-        labels=((_STATE_KEY, "404"),),
         behavior=ItemBehavior(
             use=_handle_use,
         ),

@@ -36,66 +36,76 @@ from src.plugins.item.core import (
     ItemState,
     ItemUseContext,
     Quality,
+    SlotMode,
+    StateData,
+    StateScope,
+    StateSpec,
     acquire_curse,
     add_curse_interceptor,
+    add_instance,
     add_item,
-    add_state,
     get_item,
     get_item_count,
     group_lock,
     is_item_id,
-    list_states,
+    list_instances,
     register_item,
+    register_state,
+    remove_instance,
     remove_item,
-    remove_state,
-    set_state_data,
     transferable_count,
+    update_state,
 )
 
-# 道具编号、品质、状态键（每个纸箱一个状态，键后缀为纸箱序号）与状态显示名
+# 道具编号、品质、状态显示名
 _ITEM_ID = "060"
 _QUALITY = Quality.WHITE
-_STATE_KEY_BASE = f"{_ITEM_ID}.carton"
-_STATE_KEY_PREFIX = f"{_STATE_KEY_BASE}."
 _CARTON_NAME = "纸箱"
-
-# 状态附加数据中存放的道具编号（空字符串表示空纸箱）
-_STORED_KEY = "item_id"
-
-# 黑色诅咒拦截优先级：纸箱的存储优先于其它拦截（「坚如磐石」等用默认 0）
-_CURSE_INTERCEPT_PRIORITY = 10
 
 # 参数不合法的提示文案
 _USAGE_PACK = f"用法：/item.{_ITEM_ID}.pack <道具编号>"
 _USAGE_UNPACK = f"用法：/item.{_ITEM_ID}.unpack <道具编号> [@使用对象]"
 
 
-def _carton_index(state: ItemState) -> int:
-    """返回纸箱的序号（状态键后缀不是数字时视为 0，排在最前）。"""
-    suffix = state.key[len(_STATE_KEY_PREFIX) :]
-    return int(suffix) if suffix.isdigit() else 0
+class CartonData(StateData):
+    """“纸箱”状态的数据：存放的道具编号，None 表示空纸箱。"""
+
+    item_id: str | None = None
 
 
-def _stored_item(state: ItemState) -> str | None:
-    """返回纸箱中存放的道具编号（空纸箱或数据异常时返回 None）。"""
-    stored = state.data.get(_STORED_KEY)
-    if isinstance(stored, str) and is_item_id(stored):
+_CARTON_STATE: StateSpec[CartonData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.carton",
+        item_id=_ITEM_ID,
+        label=_CARTON_NAME,
+        data_model=CartonData,
+        scope=StateScope.MEMBER_MULTI,
+        slot_mode=SlotMode.AUTO,
+    )
+)
+
+
+def _carton_index(state: ItemState[CartonData]) -> int:
+    """返回纸箱的序号（实例槽位，非法槽位视为 0，排在最前）。"""
+    return int(state.slot) if state.slot.isascii() and state.slot.isdigit() else 0
+
+
+def _stored_item(state: ItemState[CartonData]) -> str | None:
+    """返回纸箱中存放的道具编号（空纸箱或无效编号时返回 None）。"""
+    stored = state.data.item_id
+    if stored is not None and is_item_id(stored):
         return stored
     return None
 
 
-async def _cartons(group_id: int, user_id: int) -> list[ItemState]:
-    """返回成员持有的全部纸箱状态（按纸箱序号升序）。"""
-    states = [
-        state
-        for state in await list_states(group_id, user_id)
-        if state.key.startswith(_STATE_KEY_PREFIX)
-    ]
-    states.sort(key=_carton_index)
-    return states
+async def _cartons(group_id: int, user_id: int) -> list[ItemState[CartonData]]:
+    """返回成员持有的全部纸箱状态实例（按纸箱序号升序）。"""
+    return await list_instances(group_id, user_id, _CARTON_STATE)
 
 
-def _empty_carton(cartons: list[ItemState]) -> ItemState | None:
+def _empty_carton(
+    cartons: list[ItemState[CartonData]],
+) -> ItemState[CartonData] | None:
     """返回第一个空纸箱（没有空纸箱时返回 None）。"""
     for state in cartons:
         if _stored_item(state) is None:
@@ -103,24 +113,14 @@ def _empty_carton(cartons: list[ItemState]) -> ItemState | None:
     return None
 
 
-def _carton_with(cartons: list[ItemState], item_id: str) -> ItemState | None:
+def _carton_with(
+    cartons: list[ItemState[CartonData]], item_id: str
+) -> ItemState[CartonData] | None:
     """返回存放指定道具的第一个纸箱（没有时返回 None）。"""
     for state in cartons:
         if _stored_item(state) == item_id:
             return state
     return None
-
-
-def _next_carton_key(cartons: list[ItemState]) -> str:
-    """为新纸箱生成状态键（在现存纸箱的序号中取最小可用值）。
-
-    拆箱后该序号被释放，再使用一件纸箱会复用它。
-    """
-    used = {_carton_index(state) for state in cartons}
-    index = 1
-    while index in used:
-        index += 1
-    return f"{_STATE_KEY_PREFIX}{index}"
 
 
 def _item_label(item_id: str) -> str:
@@ -155,8 +155,8 @@ def _parse_targets(args: Message, event: GroupMessageEvent) -> tuple[int, ...]:
 
     OneBot v11 适配器会把消息末尾的 @机器人（其后可跟一个纯空白文本段）
     当作呼叫机器人处理并删除（见适配器 _check_at_me），此时该 @ 段已不在
-    命令参数中。补回它才能按“不能交给机器人”拒绝，而不是静默改为默认
-    的使用对象（自己）。
+    命令参数中。补回它才能按“不能交给机器人”拒绝，而不是静默改为默认的
+    使用对象（自己）。
     """
     targets = _parse_at_targets(args)
     self_id = str(event.self_id)
@@ -168,17 +168,9 @@ def _parse_targets(args: Message, event: GroupMessageEvent) -> tuple[int, ...]:
 
 
 async def _handle_use(context: ItemUseContext) -> None:
-    """使用效果：登记一个空的纸箱状态（永久）并发送提示。"""
+    """使用效果：登记一个空的纸箱状态实例（永久）并发送提示。"""
     cartons = await _cartons(context.group_id, context.user_id)
-    await add_state(
-        context.group_id,
-        context.user_id,
-        state=ItemState(
-            key=_next_carton_key(cartons),
-            item_id=_ITEM_ID,
-            data={_STORED_KEY: ""},
-        ),
-    )
+    await add_instance(context.group_id, context.user_id, _CARTON_STATE, CartonData())
     await context.send(
         f"{context.user_name} 使用了 {context.item.label}，箱子已经备好。\n"
         f"当前共有 {len(cartons) + 1} 个“{_CARTON_NAME}”。"
@@ -196,18 +188,19 @@ async def _intercept_curse(context: ItemUseContext) -> bool:
     carton = _empty_carton(await _cartons(context.group_id, context.user_id))
     if carton is None:
         return False
-    stored = await set_state_data(
+    stored = await update_state(
         context.group_id,
         context.user_id,
-        carton.key,
-        {**carton.data, _STORED_KEY: context.item.item_id},
+        _CARTON_STATE,
+        lambda _data: CartonData(item_id=context.item.item_id),
+        slot=carton.slot,
     )
-    if not stored:
+    if stored is None:
         # 不可达：纸箱状态永久有效，读到空纸箱后不会失效
         return False
     logger.info(
         f"群 {context.group_id} 成员 {context.user_id} 的“{_CARTON_NAME}”"
-        f"（{carton.key}）收下了黑色诅咒 {context.item.label}"
+        f"（{carton.slot}）收下了黑色诅咒 {context.item.label}"
     )
     await context.send(
         f"{context.user_name} 的“{_CARTON_NAME}”把黑色诅咒 {context.item.label} "
@@ -275,11 +268,12 @@ async def handle_pack(
             )
             await _reply(bot, event, "存入失败：道具状态异常，本次未存入。")
             return
-        await set_state_data(
+        await update_state(
             event.group_id,
             event.user_id,
-            carton.key,
-            {**carton.data, _STORED_KEY: item_id},
+            _CARTON_STATE,
+            lambda _data: CartonData(item_id=item_id),
+            slot=carton.slot,
         )
     await send_group_text(
         bot,
@@ -332,7 +326,7 @@ async def handle_unpack(
                 f"{name} 打开了“{_CARTON_NAME}”，"
                 f"{target_name} 获得了 {definition.label}。"
             )
-        await remove_state(event.group_id, event.user_id, carton.key)
+        await remove_instance(event.group_id, event.user_id, _CARTON_STATE, carton.slot)
         if definition.quality is Quality.BLACK_CURSE:
             # 黑色诅咒：按正常获得流程处理（发送详情、询问拦截器、未被
             # 拦截时自动使用），可能被对方的空纸箱或护盾再次拦下
@@ -386,7 +380,6 @@ register_item(
             "（未指定使用对象则默认为自己）。"
         ),
         note="mc王朝了",
-        labels=((_STATE_KEY_BASE, _CARTON_NAME),),
         behavior=ItemBehavior(
             use=_handle_use,
         ),

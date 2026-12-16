@@ -20,62 +20,51 @@ from src.plugins.item.core import (
     ItemState,
     ItemUseContext,
     Quality,
+    SlotMode,
+    StateData,
+    StateScope,
+    StateSpec,
     add_curse_interceptor,
-    add_state,
-    list_states,
+    add_instance,
+    list_instances,
     register_item,
-    remove_state,
+    register_state,
+    remove_instance,
 )
 
-# 道具编号、品质、状态键前缀、状态显示名与状态持续时长（秒）
+# 道具编号、品质、状态显示名与状态持续时长（秒）
 _ITEM_ID = "723"
 _QUALITY = Quality.GRAY
-_STATE_KEY_BASE = f"{_ITEM_ID}.shield"
-_STATE_KEY_PREFIX = f"{_STATE_KEY_BASE}."
 _SHIELD_NAME = "玉璋护盾"
 _DURATION_SECONDS = 3600.0
 
+_SHIELD_STATE: StateSpec[StateData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.shield",
+        item_id=_ITEM_ID,
+        label=_SHIELD_NAME,
+        data_model=StateData,
+        scope=StateScope.MEMBER_MULTI,
+        slot_mode=SlotMode.AUTO,
+    )
+)
 
-async def _active_states(group_id: int, user_id: int) -> list[ItemState]:
-    """返回成员持有的全部有效「玉璋护盾」状态（按到期时间升序）。
 
-    expires_at 为 None（异常数据）的条目排在最前，优先被消耗。
+async def _active_states(group_id: int, user_id: int) -> list[ItemState[StateData]]:
+    """返回成员持有的全部有效「玉璋护盾」状态实例（按到期时间升序）。
+
+    expires_at 为 None（异常数据）的实例排在最前，优先被消耗。
     """
-    states = [
-        state
-        for state in await list_states(group_id, user_id)
-        if state.key.startswith(_STATE_KEY_PREFIX)
-    ]
-    states.sort(key=lambda state: state.expires_at or 0.0)
-    return states
-
-
-async def _next_state_key(group_id: int, user_id: int) -> str:
-    """为新的一层护盾生成状态键（在现存有效状态的序号中取最小可用值）。
-
-    已过期但未清理的状态可能占用同序号键；add_state 添加同键状态时
-    会覆盖旧条目，序号仍可复用。
-    """
-    used: set[int] = set()
-    for state in await _active_states(group_id, user_id):
-        suffix = state.key[len(_STATE_KEY_PREFIX) :]
-        if suffix.isdigit():
-            used.add(int(suffix))
-    index = 1
-    while index in used:
-        index += 1
-    return f"{_STATE_KEY_PREFIX}{index}"
+    return await list_instances(group_id, user_id, _SHIELD_STATE, order="expiry")
 
 
 async def _handle_use(context: ItemUseContext) -> None:
     """使用效果：登记一层持续 1 小时的「玉璋护盾」并发送提示。"""
-    await add_state(
+    await add_instance(
         context.group_id,
         context.user_id,
-        state=ItemState(
-            key=await _next_state_key(context.group_id, context.user_id),
-            item_id=_ITEM_ID,
-        ),
+        _SHIELD_STATE,
+        StateData(),
         duration_seconds=_DURATION_SECONDS,
     )
     layers = len(await _active_states(context.group_id, context.user_id))
@@ -97,7 +86,9 @@ async def _intercept_curse(context: ItemUseContext) -> bool:
     states = await _active_states(context.group_id, context.user_id)
     if not states:
         return False
-    await remove_state(context.group_id, context.user_id, states[0].key)
+    await remove_instance(
+        context.group_id, context.user_id, _SHIELD_STATE, states[0].slot
+    )
     remaining = len(states) - 1
     logger.info(
         f"群 {context.group_id} 成员 {context.user_id} 的"
@@ -127,7 +118,6 @@ register_item(
         description="关键抵挡！",
         effect="使用后获得持续1小时的“玉璋护盾”状态：抵消一次黑色诅咒",
         note="岩石的重量，令人安心",
-        labels=((_STATE_KEY_BASE, _SHIELD_NAME),),
         behavior=ItemBehavior(
             use=_handle_use,
         ),

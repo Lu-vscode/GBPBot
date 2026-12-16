@@ -16,11 +16,11 @@
 为"龙"），也可用 /item.680.debug 清除自己的「区」状态；同时持有「区」
 与「龙」时「龙」优先生效。
 
-显示名替换由 core/naming.py 的群消息改写机制统一完成（本模块只登记
-「区」→“区宝宝”、“龙”→“龙”两条规则）；成员显示名在登记状态时快照
-保存（原名与常规截断形式，见 name_variants），状态持续期间成员修改群
-昵称属于未覆盖的边界情况。多个称呼类状态同时生效时按品质决定优先级
-（蓝色稀有的“改名”优先于“龙”，灰色垃圾的“龙”优先于“区”）。
+显示名替换由 core/naming.py 的群消息改写机制统一完成（本模块声明
+称呼类状态 678.worm、680.dragon 的改写规则，数据模型为 NameOverrideData，
+候选名与替换称呼存于状态数据）；状态持续期间成员修改群昵称属于未覆盖的
+边界情况。多个称呼类状态同时生效时按品质决定优先级（蓝色稀有的“改名”
+优先于“龙”，灰色垃圾的“龙”优先于“区”）。
 """
 
 import random
@@ -42,21 +42,24 @@ from src.plugins.item.core import (
     ItemBehavior,
     ItemDefinition,
     ItemKind,
-    ItemState,
     ItemUseContext,
+    NameOverrideData,
     Quality,
+    StateData,
+    StateSpec,
     acquire_curse,
     add_item,
     add_name_rule,
-    add_state,
     draw_item_of_quality,
     get_item,
     get_rank_entries,
     get_state,
-    list_state_holders,
+    list_holders,
     name_variants,
     register_item,
+    register_state,
     remove_state,
+    set_state,
 )
 
 # 道具编号
@@ -65,23 +68,15 @@ _WORM_ID = "678"
 _WRATH_ID = "679"
 _DRAGON_ID = "680"
 
-# 「区」状态键（由 678 产生）与状态持续时长（秒）：1 天
-_STATE_KEY = f"curse.{_WORM_ID}"
+# 「区」状态的持续时长（秒）：1 天
 _DURATION_SECONDS = 86400.0
 
-# 680 的两个状态键：「真龙」永久有效，「龙」持续 1 天
-_TRUE_DRAGON_STATE_KEY = f"{_DRAGON_ID}.true_dragon"
-_DRAGON_STATE_KEY = f"{_DRAGON_ID}.dragon"
+# 680 的两个状态：「真龙」永久有效，「龙」持续 1 天
 _DRAGON_DURATION_SECONDS = 86400.0
 
 # 显示名替换的目标文案：「区」状态称呼为“区宝宝”，「龙」状态称呼为“龙”
 _WORM_REPLACEMENT = "区宝宝"
 _DRAGON_REPLACEMENT = "龙"
-
-# 群消息中的称呼改写：持有「区」时称“区宝宝”，持有「龙」时称“龙”；
-# 与其它称呼类道具同时生效时按品质决定优先级（见 core/naming.py）
-add_name_rule(_STATE_KEY, _WORM_REPLACEMENT, priority=Quality.BLACK_CURSE)
-add_name_rule(_DRAGON_STATE_KEY, _DRAGON_REPLACEMENT, priority=Quality.GRAY)
 
 # 区从天降的发放节奏：最多三名其它成员，每分钟发放一份「区」诅咒
 _GRANT_COUNT = 3
@@ -90,6 +85,38 @@ _GRANT_INTERVAL_SECONDS = 60.0
 # 区从天降待发放队列的检查间隔（秒）与机器人离线时的放弃时限（秒）
 _GRANT_CHECK_INTERVAL_SECONDS = 10
 _GRANT_GIVE_UP_SECONDS = 600.0
+
+_WORM_STATE: StateSpec[NameOverrideData] = register_state(
+    StateSpec(
+        key=f"{_WORM_ID}.worm",
+        item_id=_WORM_ID,
+        label="区",
+        data_model=NameOverrideData,
+    )
+)
+
+_TRUE_DRAGON_STATE: StateSpec[StateData] = register_state(
+    StateSpec(
+        key=f"{_DRAGON_ID}.true_dragon",
+        item_id=_DRAGON_ID,
+        label="真龙",
+        data_model=StateData,
+    )
+)
+
+_DRAGON_STATE: StateSpec[NameOverrideData] = register_state(
+    StateSpec(
+        key=f"{_DRAGON_ID}.dragon",
+        item_id=_DRAGON_ID,
+        label="龙",
+        data_model=NameOverrideData,
+    )
+)
+
+# 群消息中的称呼改写：持有「区」时称“区宝宝”，持有「龙」时称“龙”；
+# 与其它称呼类道具同时生效时按品质决定优先级（见 core/naming.py）
+add_name_rule(_WORM_STATE, priority=Quality.BLACK_CURSE)
+add_name_rule(_DRAGON_STATE, priority=Quality.GRAY)
 
 
 async def _handle_worm_use(context: ItemUseContext) -> None:
@@ -102,13 +129,12 @@ async def _handle_worm_use(context: ItemUseContext) -> None:
     await context.send(
         f"{context.user_name} 变成了“区”！\n1天之内，Bot 会一直称呼 TA 为“区宝宝”。"
     )
-    await add_state(
+    await set_state(
         context.group_id,
         context.user_id,
-        state=ItemState(
-            key=_STATE_KEY,
-            item_id=_WORM_ID,
-            data={"names": name_variants(context.user_name)},
+        _WORM_STATE,
+        NameOverrideData(
+            names=name_variants(context.user_name), replacement=_WORM_REPLACEMENT
         ),
         duration_seconds=_DURATION_SECONDS,
     )
@@ -123,7 +149,6 @@ register_item(
         effect="使用后获得持续1天的“区”状态：Bot称呼你的名字变成“区宝宝”。",
         timing="自动使用",
         note="？！区区？！",
-        labels=((_STATE_KEY, "区"),),
         behavior=ItemBehavior(
             use=_handle_worm_use,
         ),
@@ -292,7 +317,7 @@ async def _can_use_wrath(context: ItemUseContext) -> str | None:
     target_id = context.target_id
     if context.args or target_id is None:
         return _USAGE_WRATH
-    if await get_state(context.group_id, context.user_id, _STATE_KEY) is None:
+    if await get_state(context.group_id, context.user_id, _WORM_STATE) is None:
         return f"只有拥有“区”状态的成员才能使用 {context.item.label}。"
     if target_id in get_bot_list() or context.bot.self_id == str(target_id):
         return f"不能对机器人使用 {context.item.label}。"
@@ -349,7 +374,7 @@ register_item(
 
 async def _can_use_dragon(context: ItemUseContext) -> str | None:
     """使用前校验：必须持有「区」状态；返回错误文案时本次不消耗。"""
-    if await get_state(context.group_id, context.user_id, _STATE_KEY) is None:
+    if await get_state(context.group_id, context.user_id, _WORM_STATE) is None:
         return f"只有拥有“区”状态的成员才能使用 {context.item.label}。"
     return None
 
@@ -365,15 +390,11 @@ async def _handle_dragon_use(context: ItemUseContext) -> None:
     group_id = context.group_id
     user_id = context.user_id
     user_name = context.user_name
-    holders = len(await list_state_holders(group_id, _STATE_KEY))
+    holders = len(await list_holders(group_id, _WORM_STATE))
     chance = f"本群 {holders} 名“区”宝宝，蜕变成功的概率为 {holders}%。"
     if random.random() * 100 < holders:
-        await remove_state(group_id, user_id, _STATE_KEY)
-        await add_state(
-            group_id,
-            user_id,
-            state=ItemState(key=_TRUE_DRAGON_STATE_KEY, item_id=_DRAGON_ID),
-        )
+        await remove_state(group_id, user_id, _WORM_STATE)
+        await set_state(group_id, user_id, _TRUE_DRAGON_STATE, StateData())
         await context.send(
             f"{user_name} 使用了 {context.item.label}。\n"
             f"{chance}\n"
@@ -417,10 +438,6 @@ register_item(
         ),
         condition="拥有“区”状态",
         note="一将功成万骨枯",
-        labels=(
-            (_TRUE_DRAGON_STATE_KEY, "真龙"),
-            (_DRAGON_STATE_KEY, "龙"),
-        ),
         behavior=ItemBehavior(
             check=_can_use_dragon,
             use=_handle_dragon_use,
@@ -435,7 +452,7 @@ dragon_cmd = on_command(f"item.{_DRAGON_ID}.dragon", rule=is_type(GroupMessageEv
 @dragon_cmd.handle()
 async def handle_item_dragon(bot: Bot, event: GroupMessageEvent) -> None:
     """处理 /item.680.dragon 命令：获得持续 1 天的「龙」状态。"""
-    if await get_state(event.group_id, event.user_id, _TRUE_DRAGON_STATE_KEY) is None:
+    if await get_state(event.group_id, event.user_id, _TRUE_DRAGON_STATE) is None:
         # 不具有“真龙”状态：静默失败
         return
     name = sender_display_name(event)
@@ -447,14 +464,11 @@ async def handle_item_dragon(bot: Bot, event: GroupMessageEvent) -> None:
         event.message_id,
         label="道具消息",
     )
-    await add_state(
+    await set_state(
         event.group_id,
         event.user_id,
-        state=ItemState(
-            key=_DRAGON_STATE_KEY,
-            item_id=_DRAGON_ID,
-            data={"names": name_variants(name)},
-        ),
+        _DRAGON_STATE,
+        NameOverrideData(names=name_variants(name), replacement=_DRAGON_REPLACEMENT),
         duration_seconds=_DRAGON_DURATION_SECONDS,
     )
 
@@ -465,11 +479,11 @@ debug_cmd = on_command(f"item.{_DRAGON_ID}.debug", rule=is_type(GroupMessageEven
 @debug_cmd.handle()
 async def handle_item_debug(bot: Bot, event: GroupMessageEvent) -> None:
     """处理 /item.680.debug 命令：清除自己的「区」状态（须持有「真龙」）。"""
-    if await get_state(event.group_id, event.user_id, _TRUE_DRAGON_STATE_KEY) is None:
+    if await get_state(event.group_id, event.user_id, _TRUE_DRAGON_STATE) is None:
         # 不具有“真龙”状态：静默失败
         return
     name = sender_display_name(event)
-    if not await remove_state(event.group_id, event.user_id, _STATE_KEY):
+    if not await remove_state(event.group_id, event.user_id, _WORM_STATE):
         await send_group_text(
             bot,
             event.group_id,

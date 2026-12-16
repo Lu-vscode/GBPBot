@@ -38,14 +38,16 @@ from src.plugins._shared.services import (
 from src.plugins.item.core import (
     ItemDefinition,
     ItemKind,
-    ItemState,
     ItemUseContext,
+    NameOverrideData,
     Quality,
+    StateSpec,
     add_name_rule,
-    add_state,
     durable_behavior,
     name_variants,
     register_item,
+    register_state,
+    set_state,
 )
 
 if TYPE_CHECKING:
@@ -54,10 +56,11 @@ if TYPE_CHECKING:
 # credits 服务的硬依赖：图片编辑插件加载时已注册，缺失时本模块直接加载失败
 _credits_service = require_service(ImageCreditsService)
 
-# 道具编号、状态键与状态持续时长（秒）：1 天
+# 道具编号、状态 ID 与状态显示名
 _ITEM_ID = "130"
-_STATE_KEY = f"{_ITEM_ID}.rename"
 _STATE_NAME = "改名"
+
+# “改名”状态的持续时长（秒）：1 天
 _DURATION_SECONDS = 86400.0
 
 # 总耐久：每使用一次扣 1 点
@@ -69,14 +72,20 @@ _CREDITS_COST = 7
 # 跨插件服务调用异常：出错时本次使用不消耗道具与 credits
 _SERVICE_ERRORS = (Exception,)
 
-# 状态附加数据中保存新名称的键（候选原名列表见 core/naming.py 的 NAMES_KEY）
-_NEW_NAME_KEY = "rename"
-
 # 送审时说明的文本场景
 _MODERATION_SCENE = "道具改名"
 
 # 用法提示文案
 _USAGE = f"请指定新名称，用法：/item.use {_ITEM_ID} [@群成员] <名称>"
+
+_RENAME_STATE: StateSpec[NameOverrideData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.rename",
+        item_id=_ITEM_ID,
+        label=_STATE_NAME,
+        data_model=NameOverrideData,
+    )
+)
 
 
 def _new_name(context: ItemUseContext) -> str:
@@ -158,14 +167,6 @@ async def _can_use(context: ItemUseContext) -> str | None:
     return await _check_credits(context)
 
 
-def _rename_of(state: ItemState) -> str | None:
-    """从状态附加数据中取出新名称，缺失时表示不改写称呼。"""
-    value = state.data.get(_NEW_NAME_KEY)
-    if isinstance(value, str) and value:
-        return value
-    return None
-
-
 def _blocked_text(result: ModerationResult) -> str:
     """审核不通过时的提示：说明原因与本次已消耗的耐久与 credits。"""
     parts = [part for part in ("、".join(result.categories), result.reason) if part]
@@ -213,17 +214,11 @@ async def _handle_use(context: ItemUseContext) -> None:
             f"从现在起1天内，Bot 会称呼 {target_name} 为“{name}”。"
         )
     await context.send(message)
-    await add_state(
+    await set_state(
         context.group_id,
         target_id,
-        state=ItemState(
-            key=_STATE_KEY,
-            item_id=_ITEM_ID,
-            data={
-                "names": name_variants(target_name),
-                _NEW_NAME_KEY: name,
-            },
-        ),
+        _RENAME_STATE,
+        NameOverrideData(names=name_variants(target_name), replacement=name),
         duration_seconds=_DURATION_SECONDS,
     )
 
@@ -304,9 +299,9 @@ async def _defer_consume(_context: ItemUseContext) -> bool:
 _BEHAVIOR = replace(_DURABILITY_BEHAVIOR, consume=_defer_consume)
 
 
-# 群消息中的称呼改写：持有“改名”状态时按状态记录的新名称称呼；
+# 群消息中的称呼改写：持有“改名”状态时按状态记录的替换称呼改写；
 # 与「区」「龙」等状态同时生效时按品质决定优先级（见 core/naming.py）
-add_name_rule(_STATE_KEY, _rename_of, priority=Quality.BLUE)
+add_name_rule(_RENAME_STATE, priority=Quality.BLUE)
 
 
 register_item(
@@ -325,7 +320,6 @@ register_item(
         note="符华不能成为律者，但律者可以成为符华",
         durability=f"{_DURABILITY_TOTAL}/{_DURABILITY_TOTAL}",
         accepts_args=True,
-        labels=((_STATE_KEY, _STATE_NAME),),
         behavior=_BEHAVIOR,
     )
 )

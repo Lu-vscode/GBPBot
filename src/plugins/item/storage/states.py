@@ -1,216 +1,503 @@
-"""道具状态的数据库读写原语与状态值对象。
+"""道具状态的数据库读写原语（原始行，不含 Pydantic 编解码）。
 
-状态值对象 ItemState 定义在本模块，并经 core（道具模块统一导入点）对外
-导出。每个函数自行开启事务；整批新增与过期清理都在单个事务内完成，
-避免并发清理重复分发到期效果。
+本模块只处理数据库事务与行读写：状态 ID 校验、数据模型编解码与业务语义
+（到期回调分发、状态变更序号等）由 core/states.py 负责。每个函数自行开启
+事务；整批写入、删除与过期清理都在单个事务内完成，并取回被覆盖或删除的
+已过期未清理状态，避免跳过到期效果分发。
 """
 
 import time
-from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any
 
 from nonebot_plugin_orm import get_session
-from sqlalchemy import delete, select, update
+from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from src.plugins.item.storage.models import ItemStateRow
 
-if TYPE_CHECKING:
-    from sqlalchemy.engine import CursorResult
+
+@dataclass(frozen=True)
+class StoredState:
+    """数据库中的一条原始状态行。"""
+
+    group_id: int
+    user_id: int
+    state_id: str
+    slot: str
+    expires_at: float | None
+    data: dict[str, Any]
+    data_version: int
+    created_at: float
+    updated_at: float
 
 
-@dataclass
-class ItemState:
-    """一个成员身上的道具状态（道具模块经状态 API 读写）。"""
+@dataclass(frozen=True)
+class RowWrite:
+    """回调式原子更新（mutate_row）的写入指令。
 
-    key: str
-    """状态键（同一成员同键状态重复添加时覆盖）。"""
+    data 为 None 表示删除该行；否则写回 data 与 expires_at。
+    """
 
-    item_id: str
-    """产生该状态的道具编号。"""
-
+    data: dict[str, Any] | None
     expires_at: float | None = None
-    """过期时间（Unix 时间戳）；None 表示永久。作为 add_state 的状态
-    模板构造时可省略（由框架按持续时长填充）。"""
-
-    data: dict[str, Any] = field(default_factory=dict)
-    """附加数据（道具模块自定义，须可 JSON 序列化）。"""
 
 
-def _as_state(row: ItemStateRow) -> ItemState:
-    """把数据库行转换为状态值对象。"""
-    return ItemState(
-        key=row.state_key,
-        item_id=row.item_id,
+@dataclass(frozen=True)
+class UniqueTransfer:
+    """replace_group_unique 的结果：新状态、被顶替的旧持有者与被顶掉的过期行。"""
+
+    state: StoredState
+    former_holders: list[tuple[int, StoredState]]
+    displaced_expired: list[StoredState]
+
+
+def _as_stored(row: ItemStateRow) -> StoredState:
+    """把数据库行转换为原始状态对象。"""
+    return StoredState(
+        group_id=int(row.group_id),
+        user_id=int(row.user_id),
+        state_id=row.state_id,
+        slot=row.slot,
         expires_at=None if row.expires_at is None else float(row.expires_at),
         data=dict(row.data or {}),
+        data_version=int(row.data_version),
+        created_at=float(row.created_at),
+        updated_at=float(row.updated_at),
     )
 
 
-def _active(state: ItemState, now: float) -> bool:
-    """判断状态在指定时刻是否仍然有效。"""
-    return state.expires_at is None or state.expires_at > now
+def _active(row: ItemStateRow, now: float) -> bool:
+    """判断数据库行在指定时刻是否仍然有效。"""
+    return row.expires_at is None or row.expires_at > now
 
 
-async def load_states(group_id: int, user_id: int) -> list[ItemState]:
-    """读取成员身上的全部状态条目（含已过期但尚未清理的条目）。"""
+def _new_stored(  # noqa: PLR0913
+    *,
+    group_id: int,
+    user_id: int,
+    state_id: str,
+    slot: str,
+    expires_at: float | None,
+    data: dict[str, Any],
+    moment: float,
+) -> StoredState:
+    """构造一条新写入的状态对象（与写入的列值保持一致）。"""
+    return StoredState(
+        group_id=group_id,
+        user_id=user_id,
+        state_id=state_id,
+        slot=slot,
+        expires_at=expires_at,
+        data=dict(data),
+        data_version=1,
+        created_at=moment,
+        updated_at=moment,
+    )
+
+
+async def load_rows(
+    group_id: int, user_id: int, state_id: str | None = None
+) -> list[StoredState]:
+    """读取成员身上的状态行（含已过期但尚未清理的条目），按状态 ID、槽位排序。"""
     statement = select(ItemStateRow).where(
         ItemStateRow.group_id == group_id,
         ItemStateRow.user_id == user_id,
     )
+    if state_id is not None:
+        statement = statement.where(ItemStateRow.state_id == state_id)
+    statement = statement.order_by(ItemStateRow.state_id, ItemStateRow.slot)
     async with get_session() as session:
         rows = (await session.execute(statement)).scalars().all()
-    return [_as_state(row) for row in rows]
+    return [_as_stored(row) for row in rows]
 
 
-async def fetch_state(
-    group_id: int, user_id: int, key: str, *, now: float | None = None
-) -> ItemState | None:
-    """读取成员身上指定键的有效状态，未找到或已过期时返回 None。"""
-    moment = time.time() if now is None else now
+async def fetch_row(
+    group_id: int, user_id: int, state_id: str, slot: str
+) -> StoredState | None:
+    """读取成员身上指定状态与槽位的一行（含已过期未清理条目）。"""
     statement = select(ItemStateRow).where(
         ItemStateRow.group_id == group_id,
         ItemStateRow.user_id == user_id,
-        ItemStateRow.state_key == key,
+        ItemStateRow.state_id == state_id,
+        ItemStateRow.slot == slot,
     )
     async with get_session() as session:
         row = (await session.execute(statement)).scalar_one_or_none()
-    if row is None:
-        return None
-    state = _as_state(row)
-    return state if _active(state, moment) else None
+    return None if row is None else _as_stored(row)
 
 
-async def upsert_states(
+async def write_row(  # noqa: PLR0913, PLR0917
     group_id: int,
     user_id: int,
-    states: Sequence[ItemState],
-    expires_at: float | None,
-) -> None:
-    """按状态键覆盖写入多条状态（整批共用同一个过期时刻）。"""
-    if not states:
-        return
-    async with get_session() as session, session.begin():
-        for state in states:
-            statement = sqlite_insert(ItemStateRow).values(
-                group_id=group_id,
-                user_id=user_id,
-                state_key=state.key,
-                item_id=state.item_id,
-                expires_at=expires_at,
-                data=dict(state.data),
-            )
-            await session.execute(
-                statement.on_conflict_do_update(
-                    index_elements=[
-                        ItemStateRow.group_id,
-                        ItemStateRow.user_id,
-                        ItemStateRow.state_key,
-                    ],
-                    set_={
-                        "item_id": state.item_id,
-                        "expires_at": expires_at,
-                        "data": dict(state.data),
-                    },
-                )
-            )
-
-
-async def delete_states(group_id: int, user_id: int, keys: Sequence[str]) -> int:
-    """删除成员身上指定键的状态，返回实际删除的条目数。"""
-    if not keys:
-        return 0
-    async with get_session() as session, session.begin():
-        result = await session.execute(
-            delete(ItemStateRow).where(
-                ItemStateRow.group_id == group_id,
-                ItemStateRow.user_id == user_id,
-                ItemStateRow.state_key.in_(list(keys)),
-            )
-        )
-    return int(cast("CursorResult[Any]", result).rowcount or 0)
-
-
-async def update_state_data(
-    group_id: int,
-    user_id: int,
-    key: str,
+    state_id: str,
+    slot: str,
     data: dict[str, Any],
+    expires_at: float | None,
     *,
     now: float | None = None,
-) -> bool:
-    """覆盖指定键有效状态的附加数据，返回是否更新（状态不存在或已过期
-    时不做任何事并返回 False）。"""
+) -> list[StoredState]:
+    """按 (群, 成员, 状态 ID, 槽位) 覆盖写入一条状态行。
+
+    写入前返回该主键下已过期但尚未清理的旧行（供调用方补发到期回调，
+    避免覆盖过期行跳过定时清理的到期效果）；仍有效的旧状态被直接覆盖，
+    不视为到期；已有行的 created_at 保持不变。
+    """
     moment = time.time() if now is None else now
     async with get_session() as session, session.begin():
-        row = await session.scalar(
-            select(ItemStateRow).where(
-                ItemStateRow.group_id == group_id,
-                ItemStateRow.user_id == user_id,
-                ItemStateRow.state_key == key,
+        displaced_rows = (
+            (
+                await session.execute(
+                    delete(ItemStateRow)
+                    .where(
+                        ItemStateRow.group_id == group_id,
+                        ItemStateRow.user_id == user_id,
+                        ItemStateRow.state_id == state_id,
+                        ItemStateRow.slot == slot,
+                        ItemStateRow.expires_at.is_not(None),
+                        ItemStateRow.expires_at <= moment,
+                    )
+                    .returning(ItemStateRow)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        displaced = [_as_stored(row) for row in displaced_rows]
+        statement = sqlite_insert(ItemStateRow).values(
+            group_id=group_id,
+            user_id=user_id,
+            state_id=state_id,
+            slot=slot,
+            expires_at=expires_at,
+            data=dict(data),
+            data_version=1,
+            created_at=moment,
+            updated_at=moment,
+        )
+        await session.execute(
+            statement.on_conflict_do_update(
+                index_elements=[
+                    ItemStateRow.group_id,
+                    ItemStateRow.user_id,
+                    ItemStateRow.state_id,
+                    ItemStateRow.slot,
+                ],
+                set_={
+                    "expires_at": expires_at,
+                    "data": dict(data),
+                    "updated_at": moment,
+                },
             )
         )
-        if row is None:
-            return False
-        state = _as_state(row)
-        if not _active(state, moment):
-            return False
+    return displaced
+
+
+async def mutate_row(  # noqa: PLR0913
+    group_id: int,
+    user_id: int,
+    state_id: str,
+    slot: str,
+    mutate: Callable[[StoredState | None], RowWrite | None],
+    *,
+    now: float | None = None,
+) -> tuple[bool, StoredState | None]:
+    """回调式原子读-改-写单条状态行。
+
+    在单个事务内读取当前行并调用 mutate（回调内完成解码、业务更新与编码），
+    按返回值写回或删除：返回 None 表示不修改（changed=False）；返回
+    RowWrite(data=None) 表示删除该行；返回 RowWrite(data=新数据) 表示写回。
+    返回 (是否发生修改, 修改后的行或 None)。
+    """
+    moment = time.time() if now is None else now
+    keys = (
+        ItemStateRow.group_id == group_id,
+        ItemStateRow.user_id == user_id,
+        ItemStateRow.state_id == state_id,
+        ItemStateRow.slot == slot,
+    )
+    async with get_session() as session, session.begin():
+        row = (
+            await session.execute(select(ItemStateRow).where(*keys))
+        ).scalar_one_or_none()
+        current = None if row is None else _as_stored(row)
+        write = mutate(current)
+        if write is None:
+            return False, None
+        if write.data is None:
+            if current is None:
+                return False, None
+            await session.execute(delete(ItemStateRow).where(*keys))
+            return True, None
+        payload = dict(write.data)
+        if current is None:
+            await session.execute(
+                sqlite_insert(ItemStateRow).values(
+                    group_id=group_id,
+                    user_id=user_id,
+                    state_id=state_id,
+                    slot=slot,
+                    expires_at=write.expires_at,
+                    data=payload,
+                    data_version=1,
+                    created_at=moment,
+                    updated_at=moment,
+                )
+            )
+            return True, _new_stored(
+                group_id=group_id,
+                user_id=user_id,
+                state_id=state_id,
+                slot=slot,
+                expires_at=write.expires_at,
+                data=payload,
+                moment=moment,
+            )
         await session.execute(
             update(ItemStateRow)
-            .where(
-                ItemStateRow.group_id == group_id,
-                ItemStateRow.user_id == user_id,
-                ItemStateRow.state_key == key,
+            .where(*keys)
+            .values(
+                expires_at=write.expires_at,
+                data=payload,
+                updated_at=moment,
             )
-            .values(data=dict(data))
         )
-    return True
+        updated = StoredState(
+            group_id=current.group_id,
+            user_id=current.user_id,
+            state_id=current.state_id,
+            slot=current.slot,
+            expires_at=write.expires_at,
+            data=payload,
+            data_version=current.data_version,
+            created_at=current.created_at,
+            updated_at=moment,
+        )
+        return True, updated
 
 
-async def select_state_holders(
-    group_id: int, key: str, *, now: float | None = None
-) -> list[tuple[int, ItemState]]:
-    """返回群内持有指定键有效状态的成员 (QQ 号, 状态)，按 QQ 号升序。"""
+async def insert_auto_slot(  # noqa: PLR0913
+    group_id: int,
+    user_id: int,
+    state_id: str,
+    data: dict[str, Any],
+    expires_at: float | None,
+    *,
+    now: float | None = None,
+) -> tuple[str, list[StoredState]]:
+    """为多实例状态写入一个新实例：在现存有效实例中取最小可用正整数槽位。
+
+    若选中槽位存在已过期未清理的旧行，先删除并返回（供调用方补发到期
+    回调）。返回 (分配的槽位, 被顶掉的过期旧行列表)。
+    """
+    moment = time.time() if now is None else now
+    async with get_session() as session, session.begin():
+        rows = (
+            (
+                await session.execute(
+                    select(ItemStateRow).where(
+                        ItemStateRow.group_id == group_id,
+                        ItemStateRow.user_id == user_id,
+                        ItemStateRow.state_id == state_id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        used = {
+            int(row.slot)
+            for row in rows
+            if row.slot.isascii() and row.slot.isdigit() and _active(row, moment)
+        }
+        index = 1
+        while index in used:
+            index += 1
+        slot = str(index)
+        displaced_rows = (
+            (
+                await session.execute(
+                    delete(ItemStateRow)
+                    .where(
+                        ItemStateRow.group_id == group_id,
+                        ItemStateRow.user_id == user_id,
+                        ItemStateRow.state_id == state_id,
+                        ItemStateRow.slot == slot,
+                        ItemStateRow.expires_at.is_not(None),
+                        ItemStateRow.expires_at <= moment,
+                    )
+                    .returning(ItemStateRow)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        await session.execute(
+            sqlite_insert(ItemStateRow).values(
+                group_id=group_id,
+                user_id=user_id,
+                state_id=state_id,
+                slot=slot,
+                expires_at=expires_at,
+                data=dict(data),
+                data_version=1,
+                created_at=moment,
+                updated_at=moment,
+            )
+        )
+        displaced = [_as_stored(row) for row in displaced_rows]
+    return slot, displaced
+
+
+async def replace_group_unique(  # noqa: PLR0913
+    group_id: int,
+    user_id: int,
+    state_id: str,
+    data: dict[str, Any],
+    expires_at: float | None,
+    *,
+    now: float | None = None,
+) -> UniqueTransfer:
+    """群内唯一状态转移：删除同群该状态的全部旧行并写入新持有者。
+
+    返回新状态、被顶替的其它成员持有者列表（按 QQ 号升序）与该成员自己
+    被顶掉的已过期未清理旧行。
+    """
+    moment = time.time() if now is None else now
+    async with get_session() as session, session.begin():
+        rows = (
+            (
+                await session.execute(
+                    select(ItemStateRow)
+                    .where(
+                        ItemStateRow.group_id == group_id,
+                        ItemStateRow.state_id == state_id,
+                    )
+                    .order_by(ItemStateRow.user_id, ItemStateRow.slot)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        former: list[tuple[int, StoredState]] = []
+        displaced_expired: list[StoredState] = []
+        for row in rows:
+            stored = _as_stored(row)
+            if row.user_id != user_id:
+                former.append((stored.user_id, stored))
+            elif not _active(row, moment):
+                displaced_expired.append(stored)
+        await session.execute(
+            delete(ItemStateRow).where(
+                ItemStateRow.group_id == group_id,
+                ItemStateRow.state_id == state_id,
+            )
+        )
+        await session.execute(
+            sqlite_insert(ItemStateRow).values(
+                group_id=group_id,
+                user_id=user_id,
+                state_id=state_id,
+                slot="",
+                expires_at=expires_at,
+                data=dict(data),
+                data_version=1,
+                created_at=moment,
+                updated_at=moment,
+            )
+        )
+    state = _new_stored(
+        group_id=group_id,
+        user_id=user_id,
+        state_id=state_id,
+        slot="",
+        expires_at=expires_at,
+        data=data,
+        moment=moment,
+    )
+    return UniqueTransfer(
+        state=state, former_holders=former, displaced_expired=displaced_expired
+    )
+
+
+async def delete_rows(
+    group_id: int,
+    user_id: int,
+    targets: Sequence[tuple[str, str]],
+) -> list[StoredState]:
+    """删除成员身上指定 (状态 ID, 槽位) 的行并返回被删除的行。
+
+    返回全部被删除的行（含有效行与已过期未清理行），由调用方区分是否
+    补发已过期条目的到期回调。
+    """
+    if not targets:
+        return []
+    conditions = [
+        and_(ItemStateRow.state_id == state_id, ItemStateRow.slot == slot)
+        for state_id, slot in targets
+    ]
+    async with get_session() as session, session.begin():
+        rows = (
+            (
+                await session.execute(
+                    delete(ItemStateRow)
+                    .where(
+                        ItemStateRow.group_id == group_id,
+                        ItemStateRow.user_id == user_id,
+                        or_(*conditions),
+                    )
+                    .returning(ItemStateRow)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return [_as_stored(row) for row in rows]
+
+
+async def select_holders(
+    group_id: int, state_id: str, *, now: float | None = None
+) -> list[tuple[int, StoredState]]:
+    """返回群内持有指定状态的有效成员 (QQ 号, 原始状态)，按 QQ 号升序。"""
     moment = time.time() if now is None else now
     statement = (
         select(ItemStateRow)
         .where(
             ItemStateRow.group_id == group_id,
-            ItemStateRow.state_key == key,
+            ItemStateRow.state_id == state_id,
         )
-        .order_by(ItemStateRow.user_id)
+        .order_by(ItemStateRow.user_id, ItemStateRow.slot)
     )
     async with get_session() as session:
         rows = (await session.execute(statement)).scalars().all()
-    holders: list[tuple[int, ItemState]] = []
-    for row in rows:
-        state = _as_state(row)
-        if _active(state, moment):
-            holders.append((int(row.user_id), state))
-    return holders
+        return [
+            (int(row.user_id), _as_stored(row)) for row in rows if _active(row, moment)
+        ]
 
 
-async def take_expired_states(
-    *, now: float | None = None
-) -> list[tuple[int, int, ItemState]]:
-    """删除全部已过期状态并返回 (群号, QQ 号, 状态) 列表。
+async def take_expired_rows(*, now: float | None = None) -> list[StoredState]:
+    """删除全部已过期状态行并返回（按群号、成员、状态 ID、槽位排序）。
 
-    删除与读取在同一个事务内完成，避免并发清理重复分发到期效果。
+    删除与读取由单条 DELETE ... RETURNING 语句原子完成，避免并发清理
+    或状态写入/删除重复分发到期效果。
     """
     moment = time.time() if now is None else now
-    statement = select(ItemStateRow).where(
-        ItemStateRow.expires_at.is_not(None),
-        ItemStateRow.expires_at <= moment,
-    )
     async with get_session() as session, session.begin():
-        rows = (await session.execute(statement)).scalars().all()
-        if not rows:
-            return []
-        await session.execute(
-            delete(ItemStateRow).where(
-                ItemStateRow.expires_at.is_not(None),
-                ItemStateRow.expires_at <= moment,
+        rows = (
+            (
+                await session.execute(
+                    delete(ItemStateRow)
+                    .where(
+                        ItemStateRow.expires_at.is_not(None),
+                        ItemStateRow.expires_at <= moment,
+                    )
+                    .returning(ItemStateRow)
+                )
             )
+            .scalars()
+            .all()
         )
-        return [(int(row.group_id), int(row.user_id), _as_state(row)) for row in rows]
+        stored = [_as_stored(row) for row in rows]
+    stored.sort(key=lambda row: (row.group_id, row.user_id, row.state_id, row.slot))
+    return stored

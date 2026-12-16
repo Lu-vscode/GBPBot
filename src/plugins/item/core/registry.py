@@ -1,8 +1,11 @@
-"""道具注册表：定义校验、注册、查询与状态显示名。
+"""道具注册表：定义校验、注册与查询。
 
 道具模块在导入期调用 register_item 注册道具；新增道具文件由 items/__init__.py
 自动发现导入，无需修改本模块。发现开发错误时抛出 ValueError，由加载器
 记录 warning 并忽略该道具，不影响其它道具与整个插件包的加载。
+
+状态的声明与注册见 core/state_spec.py（StateSpec 注册表）；道具的状态
+显示名（state_label）与状态变更序号（state_version）也由该模块提供。
 """
 
 from nonebot import logger
@@ -14,13 +17,11 @@ from src.plugins.item.core.definition import (
     Quality,
     quality_label,
 )
-from src.plugins.item.storage.states import ItemState
+from src.plugins.item.core.state_defs import DurabilityData
+from src.plugins.item.core.state_spec import StateSpec, register_state
 
 # 已注册的道具：编号 -> 定义（注册顺序即道具模块导入顺序）
 _ITEMS: dict[str, ItemDefinition] = {}
-
-# 状态键 -> 状态显示名（由各道具的 labels 在注册时汇总）
-_STATE_LABELS: dict[str, str] = {}
 
 # 道具编号的位数（三位数字字符串）
 _ITEM_ID_LENGTH = 3
@@ -29,6 +30,21 @@ _ITEM_ID_LENGTH = 3
 def is_item_id(value: str) -> bool:
     """判断是否为合法的道具编号（三位 ASCII 数字字符串）。"""
     return len(value) == _ITEM_ID_LENGTH and value.isascii() and value.isdigit()
+
+
+def _register_durability_state(definition: ItemDefinition) -> None:
+    """为耐久型道具自动注册耐久状态声明（<道具编号>.durability）。"""
+    behavior = definition.behavior
+    if behavior is None or not behavior.durable:
+        return
+    register_state(
+        StateSpec(
+            key=f"{definition.item_id}.durability",
+            item_id=definition.item_id,
+            label=None,
+            data_model=DurabilityData,
+        )
+    )
 
 
 def register_item(definition: ItemDefinition) -> ItemDefinition:
@@ -44,6 +60,9 @@ def register_item(definition: ItemDefinition) -> ItemDefinition:
     - 编号不得与已注册道具重复
     - 品质为黑色诅咒与分类为诅咒型必须同时成立（互为充要条件）；
       非黑色诅咒道具未声明 kind 时无法派生分类，同样视为开发错误
+
+    行为块声明为耐久型（behavior.durable 为 True）时，同时自动注册该道具
+    的耐久状态声明 `<道具编号>.durability`。
     """
     if not definition.item_id:
         message = "道具编号不能留空，请在道具开发时指定编号"
@@ -66,8 +85,8 @@ def register_item(definition: ItemDefinition) -> ItemDefinition:
             "分类必须同时出现"
         )
         raise ValueError(message)
+    _register_durability_state(definition)
     _ITEMS[definition.item_id] = definition
-    _STATE_LABELS.update(dict(definition.labels))
     logger.info(
         f"道具已注册：{definition.label}（{quality_label(definition.quality)}、"
         f"{kind.value}）"
@@ -111,43 +130,3 @@ def items_with_tag(tag: ItemTag) -> frozenset[str]:
     return frozenset(
         item_id for item_id, definition in _ITEMS.items() if tag in definition.tags
     )
-
-
-def state_label(state: ItemState) -> str:
-    """返回状态在文案中的显示名：优先产生该状态的道具声明的专用名称
-    （精确匹配优先，动态状态键其次匹配已声明键的公共前缀），再次为该
-    道具的名称，道具未注册时回退为状态键。"""
-    label = _STATE_LABELS.get(state.key)
-    if label is None:
-        prefix = max(
-            (key for key in _STATE_LABELS if state.key.startswith(key)),
-            key=len,
-            default=None,
-        )
-        if prefix is not None:
-            label = _STATE_LABELS[prefix]
-    if label is not None:
-        return label
-    definition = _ITEMS.get(state.item_id)
-    if definition is not None:
-        return definition.name
-    return state.key
-
-
-# 状态数据的变更序号（单元素列表以便在函数内递增）：每次状态集合
-# 变化时递增，供道具模块缓存由状态派生的数据（见 state_version）
-_states_version = [0]
-
-
-def state_version() -> int:
-    """返回状态数据的变更序号（状态新增、移除或过期清理后递增）。
-
-    道具模块缓存由状态派生的数据时可记录构建时的序号，序号未变且
-    缓存内容仍在有效期内即可复用（见 items/worm.py）。
-    """
-    return _states_version[0]
-
-
-def bump_state_version() -> None:
-    """标记状态数据已变更（由 core/states.py 的状态 API 调用）。"""
-    _states_version[0] += 1

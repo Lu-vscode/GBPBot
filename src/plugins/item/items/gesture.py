@@ -33,12 +33,14 @@ from src.plugins.item.core import (
     ItemBehavior,
     ItemDefinition,
     ItemKind,
-    ItemState,
     ItemUseContext,
     Quality,
-    add_state,
+    StateData,
+    StateSpec,
     list_states,
     register_item,
+    register_state,
+    set_state,
 )
 
 # 手势状态的持续时长（秒）：1 小时
@@ -92,11 +94,6 @@ class _GestureItem:
         """道具的显示名（"<编号> <名称>"）。"""
         return f"{self.item_id} {self.name}"
 
-    @property
-    def state_key(self) -> str:
-        """该道具产生的状态的键。"""
-        return f"{self.item_id}.gesture"
-
 
 # 本组道具的数据表（按编号升序）
 _GESTURE_ITEMS = (
@@ -145,6 +142,19 @@ _GESTURE_ITEMS = (
 # 道具编号 -> 静态信息
 _META_BY_ID = {meta.item_id: meta for meta in _GESTURE_ITEMS}
 
+# 道具编号 -> 状态声明（由本组各道具在导入期注册）
+_SPECS_BY_ID: dict[str, StateSpec[StateData]] = {
+    meta.item_id: register_state(
+        StateSpec(
+            key=f"{meta.item_id}.gesture",
+            item_id=meta.item_id,
+            label=meta.state_label,
+            data_model=StateData,
+        )
+    )
+    for meta in _GESTURE_ITEMS
+}
+
 
 async def _held_gesture_meta(group_id: int, user_id: int) -> _GestureItem | None:
     """返回成员身上本组道具产生的有效状态的信息，无此类状态时返回 None。
@@ -171,10 +181,11 @@ async def _can_use(context: ItemUseContext) -> str | None:
 async def _handle_use(context: ItemUseContext) -> None:
     """使用效果：获得持续 1 小时的手势状态并发送提示。"""
     meta = _META_BY_ID[context.item.item_id]
-    await add_state(
+    await set_state(
         context.group_id,
         context.user_id,
-        state=ItemState(key=meta.state_key, item_id=meta.item_id),
+        _SPECS_BY_ID[meta.item_id],
+        StateData(),
         duration_seconds=_DURATION_SECONDS,
     )
     await context.send(
@@ -268,7 +279,6 @@ def _register_gesture_items() -> None:
                 effect=meta.effect,
                 condition=meta.condition,
                 note=meta.note,
-                labels=((meta.state_key, meta.state_label),),
                 behavior=ItemBehavior(
                     check=_can_use,
                     use=_handle_use,

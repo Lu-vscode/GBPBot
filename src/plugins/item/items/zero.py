@@ -31,27 +31,27 @@ from src.plugins.item.core import (
     ItemState,
     ItemUseContext,
     Quality,
-    add_state,
-    add_states,
+    StateData,
+    StateScope,
+    StateSpec,
     add_user_score,
     add_user_scores,
     get_rank_entries,
     get_state,
     get_user_score,
-    list_state_holders,
     list_states,
     list_user_items,
     register_item,
+    register_state,
     remove_items,
     remove_states,
+    set_state,
     state_label,
+    transfer_state,
 )
 
-# 道具编号、状态键与状态数据中的使用者昵称快照键
+# 道具编号
 _ITEM_ID = "000"
-_ZERO_STATE_KEY = f"{_ITEM_ID}.zero"
-_REBIRTH_STATE_KEY = f"{_ITEM_ID}.rebirth"
-_OWN_STATE_KEYS = (_ZERO_STATE_KEY, _REBIRTH_STATE_KEY)
 
 # 「归零」与「新生」的冷却时长（秒）：1 天 / 1 周
 _ZERO_COOLDOWN_SECONDS = 86400.0
@@ -60,8 +60,36 @@ _REBIRTH_COOLDOWN_SECONDS = 604800.0
 # 使用 000 时随使用者一同归零的其它成员人数上限
 _OTHER_LIMIT = 10
 
-# 清空状态文案中的状态显示名由产生状态的道具在 labels 中声明（见
-# core/registry.py 的 state_label），未声明的回退为道具名称
+
+class CooldownData(StateData):
+    """「归零」/「新生」状态的数据：登记时的昵称快照与冷却截止时刻。"""
+
+    name: str
+    ready_at: float | None = None
+
+
+_ZERO_STATE: StateSpec[CooldownData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.zero",
+        item_id=_ITEM_ID,
+        label="归零",
+        data_model=CooldownData,
+        scope=StateScope.GROUP_UNIQUE,
+    )
+)
+
+_REBIRTH_STATE: StateSpec[CooldownData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.rebirth",
+        item_id=_ITEM_ID,
+        label="新生",
+        data_model=CooldownData,
+        scope=StateScope.GROUP_UNIQUE,
+    )
+)
+
+# 本道具的两个群内唯一状态声明（状态转移时逐一顶替旧持有者）
+_OWN_STATES = (_ZERO_STATE, _REBIRTH_STATE)
 
 
 async def _set_score(group_id: int, user_id: int, name: str, score: int) -> None:
@@ -71,22 +99,17 @@ async def _set_score(group_id: int, user_id: int, name: str, score: int) -> None
         await add_user_score(group_id, user_id, name, score - current)
 
 
-def _state_label(state: ItemState) -> str:
-    """返回状态在文案中的显示名（见 core/registry.py 的 state_label）。"""
+def _state_label(state: ItemState[CooldownData]) -> str:
+    """返回状态在文案中的显示名（见 core/state_spec.py 的 state_label）。"""
     return state_label(state)
 
 
-def _new_state(key: str, user_name: str) -> ItemState:
-    """构造「归零」/「新生」状态（登记时的昵称快照，冷却记录为空）。"""
-    return ItemState(key=key, item_id=_ITEM_ID, data={"user_name": user_name})
-
-
-def _cooldown_remaining(state: ItemState, *, now: float) -> float | None:
+def _cooldown_remaining(state: ItemState[CooldownData], *, now: float) -> float | None:
     """返回状态的剩余冷却秒数；没有冷却记录或冷却已过时返回 None。"""
-    ready_at = state.data.get("ready_at")
-    if isinstance(ready_at, bool) or not isinstance(ready_at, (int, float)):
+    ready_at = state.data.ready_at
+    if ready_at is None:
         return None
-    remaining = float(ready_at) - now
+    remaining = ready_at - now
     return remaining if remaining > 0 else None
 
 
@@ -102,22 +125,18 @@ def _format_remaining(seconds: float) -> str:
     return f"{minute}分钟"
 
 
-async def _remove_former_holders(group_id: int, user_id: int) -> list[tuple[int, str]]:
-    """移除群内其它成员身上的「归零」与「新生」状态，返回 (QQ 号, 群昵称)。
-
-    昵称取状态登记时保存的快照（缺失时回退为 QQ 号）；两个状态键的
-    持有者正常为同一人，按成员合并去重后统一移除。
-    """
+async def _transfer_own_states(
+    group_id: int, user_id: int, user_name: str
+) -> list[tuple[int, str]]:
+    """把「归零」与「新生」转移给自己（顶替群内旧持有者），返回 (QQ 号, 昵称)。"""
     former: dict[int, str] = {}
-    for key in _OWN_STATE_KEYS:
-        for holder_id, state in await list_state_holders(group_id, key):
-            if holder_id == user_id:
-                # 不可达：使用者自己的状态已在清空步骤移除
-                continue
-            name = str(state.data.get("user_name") or "").strip()
+    for spec in _OWN_STATES:
+        _, former_holders = await transfer_state(
+            group_id, user_id, spec, CooldownData(name=user_name)
+        )
+        for holder_id, holder_state in former_holders:
+            name = holder_state.data.name.strip()
             former[holder_id] = name or f"QQ {holder_id}"
-    for holder_id in former:
-        await remove_states(group_id, holder_id, list(_OWN_STATE_KEYS))
     return list(former.items())
 
 
@@ -139,22 +158,18 @@ async def _handle_use(context: ItemUseContext) -> None:
         [(definition.item_id, count) for definition, count in lost_items],
     )
     lost_states = await list_states(group_id, user_id)
-    await remove_states(group_id, user_id, [state.key for state in lost_states])
+    await remove_states(
+        group_id, user_id, [(state.spec, state.slot) for state in lost_states]
+    )
+    own_keys = {spec.key for spec in _OWN_STATES}
     lost_state_labels = [
-        _state_label(state) for state in lost_states if state.key not in _OWN_STATE_KEYS
+        _state_label(state) for state in lost_states if state.key not in own_keys
     ]
 
-    # 同步段二：把「归零」与「新生」从旧持有者手中收回（状态转移）
-    former_holders = await _remove_former_holders(group_id, user_id)
+    # 同步段二：把「归零」与「新生」从旧持有者手中收回（状态转移给自己）
+    former_holders = await _transfer_own_states(group_id, user_id, user_name)
 
-    # 同步段三：自己获得「归零」与「新生」（冷却记录为空，即时可用）
-    await add_states(
-        group_id,
-        user_id,
-        states=[_new_state(key, user_name) for key in _OWN_STATE_KEYS],
-    )
-
-    # 同步段四：自己与随机抽选的其它成员决斗分数归零（批量写盘一次）
+    # 同步段三：自己与随机抽选的其它成员决斗分数归零（批量写盘一次）
     candidates = [
         entry for entry in await get_rank_entries(group_id) if entry[0] != user_id
     ]
@@ -198,7 +213,7 @@ zero_cmd = on_command(f"item.{_ITEM_ID}.zero", rule=is_type(GroupMessageEvent))
 @zero_cmd.handle()
 async def handle_item_zero(bot: Bot, event: GroupMessageEvent) -> None:
     """处理 /item.000.zero 命令：将自己的决斗分数设为 0（冷却 1 天）。"""
-    state = await get_state(event.group_id, event.user_id, _ZERO_STATE_KEY)
+    state = await get_state(event.group_id, event.user_id, _ZERO_STATE)
     if state is None:
         # 不具有“归零”状态：静默失败
         return
@@ -217,14 +232,11 @@ async def handle_item_zero(bot: Bot, event: GroupMessageEvent) -> None:
     # 同步段：结算分数并按当前时刻刷新冷却记录
     current = await get_user_score(event.group_id, event.user_id)
     await _set_score(event.group_id, event.user_id, name, 0)
-    await add_state(
+    await set_state(
         event.group_id,
         event.user_id,
-        state=ItemState(
-            key=_ZERO_STATE_KEY,
-            item_id=_ITEM_ID,
-            data={"user_name": name, "ready_at": now + _ZERO_COOLDOWN_SECONDS},
-        ),
+        _ZERO_STATE,
+        CooldownData(name=name, ready_at=now + _ZERO_COOLDOWN_SECONDS),
     )
     if current == 0:
         text = f"{name} 的决斗分数已经为 0，没有变化。"
@@ -239,7 +251,7 @@ rebirth_cmd = on_command(f"item.{_ITEM_ID}.rebirth", rule=is_type(GroupMessageEv
 @rebirth_cmd.handle()
 async def handle_item_rebirth(bot: Bot, event: GroupMessageEvent) -> None:
     """处理 /item.000.rebirth 命令：将自己的决斗分数取绝对值（冷却 1 周）。"""
-    state = await get_state(event.group_id, event.user_id, _REBIRTH_STATE_KEY)
+    state = await get_state(event.group_id, event.user_id, _REBIRTH_STATE)
     if state is None:
         # 不具有“新生”状态：静默失败
         return
@@ -259,14 +271,11 @@ async def handle_item_rebirth(bot: Bot, event: GroupMessageEvent) -> None:
     current = await get_user_score(event.group_id, event.user_id)
     reborn = abs(current)
     await _set_score(event.group_id, event.user_id, name, reborn)
-    await add_state(
+    await set_state(
         event.group_id,
         event.user_id,
-        state=ItemState(
-            key=_REBIRTH_STATE_KEY,
-            item_id=_ITEM_ID,
-            data={"user_name": name, "ready_at": now + _REBIRTH_COOLDOWN_SECONDS},
-        ),
+        _REBIRTH_STATE,
+        CooldownData(name=name, ready_at=now + _REBIRTH_COOLDOWN_SECONDS),
     )
     if reborn == current:
         text = f"{name} 的决斗分数没有变化。"

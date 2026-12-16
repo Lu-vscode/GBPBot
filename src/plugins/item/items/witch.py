@@ -12,7 +12,10 @@ _shared/services/ 的决斗事件服务），仍可被他人发起决斗；持�
 不满足时本次不消耗）。
 
 两个状态均为永久状态（不设过期时刻）：只会被 413 清除，或由 613 自身
-转化为“残骸”。文案参考《魔法少女的魔女审判》的设定：魔女因子受精神
+转化为“残骸”。“魔女因子”为跨模块共享状态声明 FACTOR_STATE（数据模型
+LayersData，定义在 core/state_defs.py），供其它道具读取层数。
+
+文案参考《魔法少女的魔女审判》的设定：魔女因子受精神
 压力刺激而活跃，带来杀意与指甲变长等外貌异变；彻底魔女化者失去人形、
 成为不死的“残骸”，同时失去魔法；【特雷德基姆】是能杀死魔女的药，
 名称取自拉丁语的“13”，用以给不死怪物以死亡的救赎。
@@ -25,24 +28,27 @@ from src.plugins._shared.services import (
     require_service,
 )
 from src.plugins.item.core import (
+    FACTOR_STATE,
     ItemBehavior,
     ItemDefinition,
     ItemKind,
-    ItemState,
     ItemUseContext,
+    LayersData,
     Quality,
-    add_state,
+    StateData,
+    StateSpec,
     get_state,
     get_user_score,
     register_item,
+    register_state,
+    remove_state,
     remove_states,
+    set_state,
 )
 
-# 道具编号与状态键
+# 道具编号
 _WITCH_ID = "613"
 _TREDECIM_ID = "413"
-_FACTOR_STATE_KEY = f"{_WITCH_ID}.factor"
-_REMAINS_STATE_KEY = f"{_WITCH_ID}.remains"
 
 # “魔女因子”的层数上限：超过（即第 14 层）时转化为“残骸”
 _FACTOR_LIMIT = 13
@@ -54,27 +60,21 @@ _BLOCK_REASON = "你已化为“残骸”，无法发起决斗。"
 # 保证服务已注册；服务缺失时本道具模块加载失败并被加载器忽略）
 _event_service = require_service(DuelEventService)
 
-
-async def _has_state(group_id: int, user_id: int, key: str) -> bool:
-    """判断成员是否持有指定键的有效状态（已过期等待清理的不计入）。"""
-    return await get_state(group_id, user_id, key) is not None
-
-
-def _layers_of(state: ItemState | None) -> int:
-    """返回状态记录的层数（状态不存在或层数数据异常时视为 0 层）。"""
-    if state is None:
-        return 0
-    value = state.data.get("layers")
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        return 0
-    return value
+_REMAINS_STATE: StateSpec[StateData] = register_state(
+    StateSpec(
+        key=f"{_WITCH_ID}.remains",
+        item_id=_WITCH_ID,
+        label="残骸",
+        data_model=StateData,
+    )
+)
 
 
 async def _on_duel_event(event: DuelEvent) -> None:
     """决斗事件处理：发起方持有有效的「残骸」状态时阻断本次发起。"""
     if event.kind is not DuelEventKind.CHALLENGE:
         return
-    if await _has_state(event.group_id, event.challenger_id, _REMAINS_STATE_KEY):
+    if await get_state(event.group_id, event.challenger_id, _REMAINS_STATE) is not None:
         event.block_reason = _BLOCK_REASON
 
 
@@ -90,32 +90,26 @@ async def _handle_witch_use(context: ItemUseContext) -> None:
     group_id = context.group_id
     user_id = context.user_id
     name = context.user_name
-    if await _has_state(group_id, user_id, _REMAINS_STATE_KEY):
+    if await get_state(group_id, user_id, _REMAINS_STATE) is not None:
         await context.send(
             f"{name} 已化为“残骸”，魔法与自我都已被吞噬，魔女因子再也无法活化。"
         )
         return
-    layers = _layers_of(await get_state(group_id, user_id, _FACTOR_STATE_KEY)) + 1
+    factor = await get_state(group_id, user_id, FACTOR_STATE)
+    layers = (factor.data.layers if factor is not None else 0) + 1
     if layers > _FACTOR_LIMIT:
-        await remove_states(group_id, user_id, [_FACTOR_STATE_KEY])
-        await add_state(
-            group_id,
-            user_id,
-            state=ItemState(key=_REMAINS_STATE_KEY, item_id=_WITCH_ID),
-        )
+        await remove_state(group_id, user_id, FACTOR_STATE)
+        await set_state(group_id, user_id, _REMAINS_STATE, StateData())
         await context.send(
             f"{name} 失去了全部“魔女因子”，人形彻底崩坏，成为了不死的“残骸”。\n"
             f"从此 {name} 无法发起决斗，体内也再无魔女因子可以活化。"
         )
         return
-    await add_state(
+    await set_state(
         group_id,
         user_id,
-        state=ItemState(
-            key=_FACTOR_STATE_KEY,
-            item_id=_WITCH_ID,
-            data={"layers": layers},
-        ),
+        FACTOR_STATE,
+        LayersData(layers=layers),
     )
     await context.send(
         f"{name} 的魔女因子被刺激得活跃起来：获得 1 层“魔女因子”（当前 {layers} 层）。"
@@ -124,9 +118,9 @@ async def _handle_witch_use(context: ItemUseContext) -> None:
 
 async def _can_use_tredecim(context: ItemUseContext) -> str | None:
     """使用前校验：必须持有“魔女因子”或“残骸”状态；返回错误文案时不消耗。"""
-    if await _has_state(context.group_id, context.user_id, _FACTOR_STATE_KEY):
+    if await get_state(context.group_id, context.user_id, FACTOR_STATE) is not None:
         return None
-    if await _has_state(context.group_id, context.user_id, _REMAINS_STATE_KEY):
+    if await get_state(context.group_id, context.user_id, _REMAINS_STATE) is not None:
         return None
     return f"只有体内仍有“魔女因子”或已化为“残骸”的成员才能使用 {context.item.label}。"
 
@@ -136,9 +130,14 @@ async def _handle_tredecim_use(context: ItemUseContext) -> None:
     group_id = context.group_id
     user_id = context.user_id
     name = context.user_name
-    layers = _layers_of(await get_state(group_id, user_id, _FACTOR_STATE_KEY))
-    has_remains = await _has_state(group_id, user_id, _REMAINS_STATE_KEY)
-    await remove_states(group_id, user_id, [_FACTOR_STATE_KEY, _REMAINS_STATE_KEY])
+    factor = await get_state(group_id, user_id, FACTOR_STATE)
+    layers = factor.data.layers if factor is not None else 0
+    has_remains = await get_state(group_id, user_id, _REMAINS_STATE) is not None
+    await remove_states(
+        group_id,
+        user_id,
+        [(FACTOR_STATE, ""), (_REMAINS_STATE, "")],
+    )
     current = await get_user_score(group_id, user_id)
     if current:
         await context.add_score(-current)
@@ -168,10 +167,6 @@ register_item(
         ),
         timing="自动使用",
         note="魔女化的进程无法逆转",
-        labels=(
-            (_FACTOR_STATE_KEY, "魔女因子"),
-            (_REMAINS_STATE_KEY, "残骸"),
-        ),
         behavior=ItemBehavior(
             use=_handle_witch_use,
         ),

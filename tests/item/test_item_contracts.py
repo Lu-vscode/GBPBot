@@ -52,7 +52,8 @@ LEGACY_MODULES = ("_framework", "_craft", "_durability", "_models", "_store")
 
 # 装配点规模与公开导出的下限：防止子模块重回包入口
 MAX_ENTRY_LINES = 100
-MIN_CORE_EXPORTS = 55
+MIN_CORE_EXPORTS = 92
+MIN_STATE_SPECS = 43
 MIN_ITEMS = 60
 
 # 合成大成功（紫→两件金）/大失败（灰→两件黑诅咒）越过品质边界时的道具件数
@@ -266,8 +267,10 @@ def _check_registry_validation(
         registry._ITEMS.pop("998", None)
 
 
-def _check_registry_labels(rec: Recorder, core: Any, registry: Any) -> None:
-    """检查功能标签与状态显示名。"""
+def _check_registry_labels(  # noqa: PLR0915
+    rec: Recorder, core: Any, state_spec: Any
+) -> None:
+    """检查功能标签、状态注册表、显示名与状态变更序号。"""
     items = core.iter_items()
     tagged = core.items_with_tag(core.ItemTag.COPY)
     by_check = frozenset(
@@ -280,33 +283,163 @@ def _check_registry_labels(rec: Recorder, core: Any, registry: Any) -> None:
         not core.has_tag("zzz", core.ItemTag.COPY),
     )
 
-    state = core.ItemState
-    rec.equal(
-        "状态显示名：精确匹配",
-        core.state_label(state(key="131.checkpoint", item_id="131")),
-        "存档点",
+    specs = core.iter_state_specs()
+    keys = [spec.key for spec in specs]
+    rec.truthy(
+        f"已注册状态声明数量合理（≥{MIN_STATE_SPECS}）",
+        len(specs) >= MIN_STATE_SPECS,
+        f"实际 {len(specs)} 个",
     )
-    rec.equal(
-        "状态显示名：动态键按公共前缀匹配",
-        core.state_label(state(key="314.ouroboros.layer2", item_id="314")),
-        "衔尾蛇",
+    bad_format = [
+        spec.key
+        for spec in specs
+        if not (
+            core.is_item_id(spec.item_id)
+            and spec.key.startswith(f"{spec.item_id}.")
+            and all(
+                ch.islower() or ch.isdigit() or ch == "_"
+                for ch in spec.key[len(spec.item_id) + 1 :]
+            )
+        )
+    ]
+    rec.truthy(
+        "状态键格式为 <三位道具编号>.<slug> 且归属一致",
+        not bad_format,
+        "非法：" + "、".join(bad_format),
     )
-    rec.equal(
-        "状态显示名：未注册状态回退状态键",
-        core.state_label(state(key="nope.key", item_id="not-registered")),
-        "nope.key",
+    rec.truthy(
+        "状态键按升序且无重复", keys == sorted(set(keys)), "键：" + "、".join(keys)
     )
-    named = core.get_item("250")
-    rec.truthy("用于显示名回退的道具已注册", named is not None)
-    if named is not None:
+    registered_ids = {item.item_id for item in core.iter_items()}
+    orphan = [spec.key for spec in specs if spec.item_id not in registered_ids]
+    rec.truthy(
+        "状态声明的归属道具均已注册",
+        not orphan,
+        "未注册：" + "、".join(orphan),
+    )
+
+    checkpoint = core.get_state_spec("131.checkpoint")
+    rec.truthy("状态声明 131.checkpoint 已注册", checkpoint is not None)
+    if checkpoint is not None:
+        state = core.ItemState(
+            spec=checkpoint, slot="10", expires_at=None, data=checkpoint.data_model()
+        )
+        rec.equal("状态显示名：显式 label", core.state_label(state), "存档点")
+
+    durability = core.get_state_spec("886.durability")
+    rec.truthy("耐久状态声明 886.durability 已注册", durability is not None)
+    if durability is not None:
+        state = core.ItemState(
+            spec=durability,
+            slot="",
+            expires_at=None,
+            data=core.DurabilityData(remaining=[1]),
+        )
         rec.equal(
-            "状态显示名：无专用名称时回退道具名",
-            core.state_label(state(key="unknown.state", item_id=named.item_id)),
-            named.name,
+            "状态显示名：label 为 None 时回退道具名称",
+            core.state_label(state),
+            "逃之夭夭",
         )
 
+    unregistered = core.StateSpec(
+        key="999.none",
+        item_id="999",
+        label=None,
+        data_model=core.StateData,
+    )
+    rec.equal(
+        "状态显示名：未注册道具回退状态 ID",
+        core.state_label(
+            core.ItemState(
+                spec=unregistered, slot="", expires_at=None, data=core.StateData()
+            )
+        ),
+        "999.none",
+    )
+
+    rec.truthy(
+        "ItemDefinition 不再声明 labels",
+        not hasattr(core.iter_items()[0], "labels"),
+    )
+    default_behavior = core.ItemBehavior()
+    rec.truthy(
+        "ItemBehavior 不再声明 expire 且具备 durable 标记",
+        not hasattr(default_behavior, "expire") and default_behavior.durable is False,
+    )
+
+    register_state = state_spec.register_state
+    state_cls = core.StateSpec
+    data_cls = core.StateData
+    scope = core.StateScope
+    slot_mode = core.SlotMode
+    rec.error_contains(
+        "状态注册拒绝非法键格式",
+        lambda: register_state(
+            state_cls(key="badkey", item_id="998", label="x", data_model=data_cls)
+        ),
+        "格式非法",
+    )
+    rec.error_contains(
+        "状态注册拒绝键前缀与道具编号不一致",
+        lambda: register_state(
+            state_cls(key="998.demo", item_id="997", label="x", data_model=data_cls)
+        ),
+        "不一致",
+    )
+    rec.error_contains(
+        "状态注册拒绝非 StateData 数据模型",
+        lambda: register_state(
+            state_cls(key="998.demo", item_id="998", label="x", data_model=dict)  # type: ignore[arg-type]
+        ),
+        "StateData 子类",
+    )
+    rec.error_contains(
+        "状态注册拒绝多实例缺少槽位模式",
+        lambda: register_state(
+            state_cls(
+                key="998.demo",
+                item_id="998",
+                label="x",
+                data_model=data_cls,
+                scope=scope.MEMBER_MULTI,
+            )
+        ),
+        "AUTO 或 KEYED",
+    )
+    rec.error_contains(
+        "状态注册拒绝单例声明槽位模式",
+        lambda: register_state(
+            state_cls(
+                key="998.demo",
+                item_id="998",
+                label="x",
+                data_model=data_cls,
+                slot_mode=slot_mode.AUTO,
+            )
+        ),
+        "必须为 NONE",
+    )
+    rec.error_contains(
+        "状态注册拒绝重复键",
+        lambda: register_state(
+            state_cls(key="613.factor", item_id="613", label="x", data_model=data_cls)
+        ),
+        "已被声明占用",
+    )
+
+    temp = state_cls(key="998.demo", item_id="998", label=None, data_model=data_cls)
+    try:
+        registered = register_state(temp)
+        rec.truthy("合法状态声明注册成功并返回同一对象", registered is temp)
+        rec.truthy(
+            "注册后可按状态 ID 查询",
+            core.get_state_spec("998.demo") is temp,
+        )
+    finally:
+        state_spec._STATE_SPECS.pop("998.demo", None)
+
     before = core.state_version()
-    registry.bump_state_version()
+    state_spec.bump_state_version()
     rec.equal("状态变更序号递增", core.state_version(), before + 1)
 
 
@@ -664,7 +797,7 @@ async def _run() -> int:
     _check_registry_validation(
         rec, core, _module("core.registry"), _module("core.definition")
     )
-    _check_registry_labels(rec, core, _module("core.registry"))
+    _check_registry_labels(rec, core, _module("core.state_spec"))
     _check_draw(rec, core, _module("core.registry"), _module("core.draw"))
     _check_shift_quality(rec, core)
 

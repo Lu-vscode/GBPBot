@@ -4,6 +4,7 @@
 > 本文档由 agent 编写，是本次实现（item 插件包 + duel 深度重构）的完整设计记录；
 > 未在 `docs/design/item.md` 中明确、由本次实现决定的细节均记录在此，供后续维护参考。
 > 注：签到文案后续已改为代码内置（不再经 SIGN_TEXT_* 配置），credits 数量由 sign 的 SIGN_CREDITS 配置；本文中关于 SIGN_TEXT_* 的描述为当时方案。
+> 注：道具状态系统后续已重构为 `StateSpec`（强类型 Pydantic 数据模型 + 状态注册表 + 多实例 slot 行存储，见 `docs/plan/item-state.md`）；本文 §4 的 `gbp_item_state` 表结构、§5.2 的 `ItemDefinition.labels` / `ItemBehavior.expire` 字段、§5.5 的字符串键状态 API、§5.6 耐久状态附加数据与 §5.7 的 `add_name_rule` 签名均为当时方案。
 
 ## 1. 背景与目标
 

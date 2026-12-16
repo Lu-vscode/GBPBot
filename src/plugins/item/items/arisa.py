@@ -27,47 +27,49 @@
 from nonebot import logger
 
 from src.plugins.item.core import (
+    FACTOR_STATE,
     ItemBehavior,
     ItemDefinition,
     ItemKind,
-    ItemState,
     ItemUseContext,
+    LayersData,
     Quality,
+    StateSpec,
     add_curse_interceptor,
-    add_state,
     get_item,
     get_state,
     is_item_id,
     register_item,
-    remove_state,
-    set_state_data,
+    register_state,
+    set_state,
+    update_state,
 )
 
-# 道具编号、品质、状态键与状态显示名
+# 道具编号、品质、状态显示名
 _ITEM_ID = "666"
 _QUALITY = Quality.PURPLE
-_STATE_KEY = f"{_ITEM_ID}.ignite"
 _STATE_LABEL = "点火"
 
-# “魔女因子”状态键（由 613 魔女化定义，见 items/witch.py）：附加数据为
-# {"layers": 层数}；“点火”的层数为使用时魔女因子层数的平方。613 本身
-# 不能被指定为焚毁目标（它就是魔女因子的来源）
+# “魔女因子”的来源道具编号：“点火”的层数为使用时魔女因子层数的平方。
+# 613 本身不能被指定为焚毁目标（它就是魔女因子的来源）；层数状态读取共享
+# 声明 FACTOR_STATE（613 魔女化，见 items/witch.py）
 _FACTOR_ITEM_ID = "613"
-_FACTOR_STATE_KEY = f"{_FACTOR_ITEM_ID}.factor"
-
-# 状态附加数据中的层数与指定诅咒编号
-_LAYERS_KEY = "layers"
-_CURSE_KEY = "curse_id"
 
 
-def _layers_of(state: ItemState | None) -> int:
-    """返回状态附加数据中的层数（状态缺失或数据异常时视为 0 层）。"""
-    if state is None:
-        return 0
-    value = state.data.get(_LAYERS_KEY)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        return 0
-    return value
+class IgniteData(LayersData):
+    """“点火”状态的数据：层数（魔女因子层数的平方）与指定诅咒编号。"""
+
+    curse_id: str
+
+
+_IGNITE_STATE: StateSpec[IgniteData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.ignite",
+        item_id=_ITEM_ID,
+        label=_STATE_LABEL,
+        data_model=IgniteData,
+    )
+)
 
 
 async def _check(context: ItemUseContext) -> str | None:
@@ -84,8 +86,8 @@ async def _check(context: ItemUseContext) -> str | None:
         return f"{target.label} 不是黑色诅咒，{context.item.label} 只能焚毁黑色诅咒。"
     if target.item_id == _FACTOR_ITEM_ID:
         return f"不能焚毁 {target.label}：它就是“魔女因子”的来源。"
-    factor = await get_state(context.group_id, context.user_id, _FACTOR_STATE_KEY)
-    if _layers_of(factor) < 1:
+    factor = await get_state(context.group_id, context.user_id, FACTOR_STATE)
+    if factor is None or factor.data.layers < 1:
         return f"体内没有活跃的“魔女因子”，无法使用 {context.item.label}。"
     return None
 
@@ -95,19 +97,15 @@ async def _handle_use(context: ItemUseContext) -> None:
     target = get_item(context.args[0])
     if target is None:  # 不可达：check 已校验目标道具存在
         return
-    existing = await get_state(context.group_id, context.user_id, _STATE_KEY)
-    factor_layers = _layers_of(
-        await get_state(context.group_id, context.user_id, _FACTOR_STATE_KEY)
-    )
+    existing = await get_state(context.group_id, context.user_id, _IGNITE_STATE)
+    factor = await get_state(context.group_id, context.user_id, FACTOR_STATE)
+    factor_layers = factor.data.layers if factor is not None else 0
     layers = factor_layers * factor_layers
-    await add_state(
+    await set_state(
         context.group_id,
         context.user_id,
-        state=ItemState(
-            key=_STATE_KEY,
-            item_id=_ITEM_ID,
-            data={_LAYERS_KEY: layers, _CURSE_KEY: target.item_id},
-        ),
+        _IGNITE_STATE,
+        IgniteData(layers=layers, curse_id=target.item_id),
     )
     lines = [
         f"{context.user_name} 使用了 {context.item.label}，指尖窜起一簇火苗。",
@@ -125,22 +123,24 @@ async def _intercept_curse(context: ItemUseContext) -> bool:
     只拦下使用 666 时指定的黑色诅咒；其它诅咒不受影响，交给优先级更低
     的拦截器（如「一次性纸箱」「坚如磐石」）处理。
     """
-    state = await get_state(context.group_id, context.user_id, _STATE_KEY)
-    if state is None or state.data.get(_CURSE_KEY) != context.item.item_id:
+    state = await get_state(context.group_id, context.user_id, _IGNITE_STATE)
+    if state is None or state.data.curse_id != context.item.item_id:
         return False
-    layers = _layers_of(state)
+    layers = state.data.layers
     if layers < 1:
+        # 不可达：LayersData 保证层数 >= 1；异常数据时按未拦截处理
         return False
-    remaining = layers - 1
-    if remaining:
-        await set_state_data(
-            context.group_id,
-            context.user_id,
-            _STATE_KEY,
-            {**state.data, _LAYERS_KEY: remaining},
-        )
-    else:
-        await remove_state(context.group_id, context.user_id, _STATE_KEY)
+    updated = await update_state(
+        context.group_id,
+        context.user_id,
+        _IGNITE_STATE,
+        lambda data: (
+            data.model_copy(update={"layers": data.layers - 1})
+            if data.layers > 1
+            else None
+        ),
+    )
+    remaining = updated.data.layers if updated is not None else 0
     logger.info(
         f"群 {context.group_id} 成员 {context.user_id} 的“{_STATE_LABEL}”"
         f"烧毁了黑色诅咒 {context.item.label}，剩余 {remaining} 层"
@@ -178,7 +178,6 @@ register_item(
         condition="拥有“魔女因子”状态",
         note="囚徒编号666紫藤亚里沙，拥有【点火】的魔法",
         accepts_args=True,
-        labels=((_STATE_KEY, _STATE_LABEL),),
         behavior=ItemBehavior(
             check=_check,
             use=_handle_use,

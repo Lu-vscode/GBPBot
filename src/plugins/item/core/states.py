@@ -1,136 +1,508 @@
-"""道具状态 API（道具模块使用）。
+"""道具状态 API（道具模块使用，强类型）。
 
-在 storage/states.py 的读写原语之上组合出业务语义：按时长新增状态、查询
-有效状态、覆盖附加数据、批量移除、按状态键查询持有者与过期清理。状态
-集合每次变化都会递增变更序号（见 core/registry.py 的 state_version），供
-道具模块缓存由状态派生的数据。
+在 storage/states.py 的原始行读写原语之上组合出业务语义：覆盖写入并重算
+期限、单事务原子读-改-写、多实例槽位（每实例一行）、群内唯一状态转移、
+查询有效状态与持有者、批量移除与过期清理。状态数据统一经各状态声明的
+Pydantic 模型编解码（解码失败的脏数据记录 warning 并按状态不存在处理）。
+
+状态集合每次变化都会递增变更序号（见 core/state_spec.py 的 state_version），
+供道具模块缓存由状态派生的数据。被覆盖或删除的已过期未清理状态会在写入
+或删除后补发到期回调（StateSpec.expire），避免跳过定时清理的到期效果。
 """
 
 import time
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Callable, Sequence
+from typing import Any, Literal
 
-from src.plugins.item.core.context import ItemStateExpireContext
-from src.plugins.item.core.registry import bump_state_version
-from src.plugins.item.storage.states import (
+from nonebot import logger
+from pydantic import ValidationError
+
+from src.plugins.item.core.context import StateExpireContext
+from src.plugins.item.core.state_spec import (
     ItemState,
-    delete_states,
-    fetch_state,
-    load_states,
-    select_state_holders,
-    take_expired_states,
-    update_state_data,
-    upsert_states,
+    SlotMode,
+    StateData,
+    StateScope,
+    StateSpec,
+    bump_state_version,
+    get_state_spec,
+)
+from src.plugins.item.storage.states import (
+    RowWrite,
+    StoredState,
+    delete_rows,
+    fetch_row,
+    insert_auto_slot,
+    load_rows,
+    mutate_row,
+    replace_group_unique,
+    select_holders,
+    take_expired_rows,
+    write_row,
 )
 
-
-def _state_active(state: ItemState, now: float) -> bool:
-    """判断状态在指定时刻是否仍然有效。"""
-    return state.expires_at is None or state.expires_at > now
+# 到期回调分发时的异常集合（单条处理失败不影响其它条目）
+_DISPATCH_ERRORS = (Exception,)
 
 
-async def add_state(
-    group_id: int,
-    user_id: int,
-    *,
-    state: ItemState,
-    duration_seconds: float | None = None,
-) -> None:
-    """为成员新增一件道具状态（同键旧状态被覆盖）。
+class _KeepExpiry:
+    """KEEP_EXPIRY 哨兵类型：update_state 保留原过期时刻（仅单例存在）。"""
 
-    state 提供状态键、来源道具与附加数据（expires_at 由本函数按下述
-    时长计算，传入值不使用）；duration_seconds 为 None 时状态永久
-    有效，否则自当前时刻起持续指定秒数。过期状态不在此处清理，
-    统一由定时清理分发到期效果（见 purge_expired_states）。
+    def __repr__(self) -> str:
+        return "KEEP_EXPIRY"
 
-    一次新增多件状态请用 add_states。
-    """
-    await add_states(
-        group_id, user_id, states=[state], duration_seconds=duration_seconds
+
+KEEP_EXPIRY = _KeepExpiry()
+"""update_state 的 duration_seconds 哨兵：保留状态原有的过期时刻。"""
+
+
+def _row_active(row: StoredState, now: float) -> bool:
+    """判断原始状态行在指定时刻是否仍然有效。"""
+    return row.expires_at is None or row.expires_at > now
+
+
+def _check_singleton_slot(spec: StateSpec[Any], slot: str) -> None:
+    """校验单例状态（MEMBER / GROUP_UNIQUE）未指定非空槽位。"""
+    if spec.scope is StateScope.MEMBER_MULTI:
+        message = f"状态 {spec.key} 为多实例状态，请使用实例 API 并指定 slot"
+        raise ValueError(message)
+    if slot:
+        message = f"状态 {spec.key} 为单例状态，不能指定 slot"
+        raise ValueError(message)
+
+
+def _check_multi_slot(spec: StateSpec[Any], slot: str, *, required: bool) -> None:
+    """校验多实例状态（MEMBER_MULTI）的槽位参数。"""
+    if spec.scope is not StateScope.MEMBER_MULTI:
+        message = f"状态 {spec.key} 不是多实例状态，不能使用实例 API"
+        raise ValueError(message)
+    if required and not slot:
+        message = f"状态 {spec.key} 写入或查询实例时必须指定 slot"
+        raise ValueError(message)
+
+
+def _decode_state[M: StateData](
+    spec: StateSpec[M], row: StoredState
+) -> ItemState[M] | None:
+    """把原始状态行解码为强类型状态对象；数据非法时记 warning 并返回 None。"""
+    try:
+        data = spec.data_model.model_validate(row.data)
+    except ValidationError as exc:
+        summary = exc.errors()[0].get("msg", str(exc)) if exc.errors() else str(exc)
+        logger.warning(
+            f"道具状态数据非法，按不存在处理（状态 {row.state_id}，"
+            f"槽位 {row.slot!r}，群 {row.group_id}，成员 {row.user_id}）：{summary}"
+        )
+        return None
+    return ItemState(
+        spec=spec,
+        slot=row.slot,
+        expires_at=row.expires_at,
+        data=data,
     )
 
 
-async def add_states(
+def _decode_row(row: StoredState) -> ItemState[Any] | None:
+    """按已注册的状态声明解码原始行（未注册的状态 ID 记 warning 并跳过）。"""
+    spec = get_state_spec(row.state_id)
+    if spec is None:
+        logger.warning(
+            f"发现未注册的道具状态，已忽略（状态 {row.state_id}，槽位 {row.slot!r}，"
+            f"群 {row.group_id}，成员 {row.user_id}）"
+        )
+        return None
+    return _decode_state(spec, row)
+
+
+def _expire_context(row: StoredState) -> StateExpireContext[Any] | None:
+    """把已过期状态行包装为到期上下文（解码失败时跳过）。"""
+    state = _decode_row(row)
+    if state is None:
+        return None
+    return StateExpireContext(
+        group_id=row.group_id,
+        user_id=row.user_id,
+        slot=row.slot,
+        state=state,
+    )
+
+
+async def dispatch_expired_states(
+    entries: Sequence[StateExpireContext[Any]],
+) -> None:
+    """按状态声明分发过期状态的到期回调。
+
+    供定时清理与状态写入/删除路径共用：未声明到期回调的状态静默跳过，
+    单个回调抛出的异常只记录错误日志，不影响其它条目。
+    """
+    for entry in entries:
+        handler = entry.state.spec.expire
+        if handler is None:
+            continue
+        try:
+            await handler(entry)
+        except _DISPATCH_ERRORS as exc:
+            logger.error(
+                f"处理道具 {entry.state.item_id} 的状态到期时出错"
+                f"（状态 {entry.state.key}，群 {entry.group_id}，"
+                f"成员 {entry.user_id}）：{exc}"
+            )
+
+
+async def _dispatch_rows(rows: Sequence[StoredState]) -> None:
+    """把已过期状态行解码为到期上下文并分发到期回调。"""
+    contexts = [ctx for row in rows if (ctx := _expire_context(row)) is not None]
+    if contexts:
+        await dispatch_expired_states(contexts)
+
+
+async def set_state[M: StateData](  # noqa: PLR0913
+    group_id: int,
+    user_id: int,
+    spec: StateSpec[M],
+    data: M,
+    *,
+    duration_seconds: float | None = None,
+    slot: str = "",
+) -> None:
+    """覆盖写入一条状态（并按 duration_seconds 重算期限）。
+
+    duration_seconds 为 None 时状态永久有效，否则自当前时刻起持续指定
+    秒数。单例状态（MEMBER / GROUP_UNIQUE）slot 必须为空；多实例状态须
+    提供非空 slot（AUTO 模式的自动分配请用 add_instance）。同键同槽位旧
+    状态若已过期但尚未被定时清理，会在写入后补发其到期回调。
+
+    群内唯一状态（GROUP_UNIQUE）若要顶替群内其它持有者，请用 transfer_state。
+    """
+    if spec.scope is not StateScope.MEMBER_MULTI:
+        _check_singleton_slot(spec, slot)
+    else:
+        _check_multi_slot(spec, slot, required=True)
+    moment = time.time()
+    expires_at = None if duration_seconds is None else moment + duration_seconds
+    payload = data.model_dump(mode="json")
+    displaced_rows = await write_row(
+        group_id, user_id, spec.key, slot, payload, expires_at, now=moment
+    )
+    bump_state_version()
+    if displaced_rows:
+        await _dispatch_rows(displaced_rows)
+
+
+async def update_state[M: StateData](  # noqa: PLR0913
+    group_id: int,
+    user_id: int,
+    spec: StateSpec[M],
+    updater: Callable[[M], M | None],
+    *,
+    duration_seconds: _KeepExpiry | float | None = KEEP_EXPIRY,
+    slot: str = "",
+) -> ItemState[M] | None:
+    """单事务原子读-改-写一条有效状态，返回更新后的状态。
+
+    状态不存在或已过期时返回 None 且不调用 updater。updater 接收当前强类型
+    数据并返回新数据（写回并刷新更新时间）或 None（在事务内删除该状态）。
+    duration_seconds 为 KEEP_EXPIRY（默认）时保留原过期时刻，传数值按当前
+    时刻重算期限，传 None 改为永久。数据非法时记录 warning 并视为不存在。
+    """
+    if spec.scope is not StateScope.MEMBER_MULTI:
+        _check_singleton_slot(spec, slot)
+    else:
+        _check_multi_slot(spec, slot, required=True)
+    moment = time.time()
+
+    def mutate(row: StoredState | None) -> RowWrite | None:
+        if row is None or not _row_active(row, moment):
+            return None
+        state = _decode_state(spec, row)
+        if state is None:
+            return None
+        new_data = updater(state.data)
+        if new_data is None:
+            return RowWrite(data=None)
+        if isinstance(duration_seconds, _KeepExpiry):
+            new_expires = row.expires_at
+        elif duration_seconds is None:
+            new_expires = None
+        else:
+            new_expires = moment + duration_seconds
+        return RowWrite(
+            data=new_data.model_dump(mode="json"),
+            expires_at=new_expires,
+        )
+
+    changed, result_row = await mutate_row(
+        group_id, user_id, spec.key, slot, mutate, now=moment
+    )
+    if not changed:
+        return None
+    bump_state_version()
+    if result_row is None:
+        return None
+    return _decode_state(spec, result_row)
+
+
+async def get_state[M: StateData](
+    group_id: int,
+    user_id: int,
+    spec: StateSpec[M],
+    *,
+    slot: str = "",
+) -> ItemState[M] | None:
+    """查询成员身上指定状态的有效实例，未找到或已过期时返回 None。
+
+    已过期的状态不在此处删除：其到期效果由定时清理或同键写入/删除
+    路径最终补发（见 purge_expired_states）。
+    """
+    if spec.scope is not StateScope.MEMBER_MULTI:
+        _check_singleton_slot(spec, slot)
+    else:
+        _check_multi_slot(spec, slot, required=True)
+    row = await fetch_row(group_id, user_id, spec.key, slot)
+    if row is None or not _row_active(row, time.time()):
+        return None
+    return _decode_state(spec, row)
+
+
+async def remove_state(
+    group_id: int,
+    user_id: int,
+    spec: StateSpec[Any],
+    *,
+    slot: str = "",
+) -> bool:
+    """移除成员身上指定状态（或实例），返回是否删除了该状态。
+
+    条目若已过期但尚未清理，删除后仍会补发其到期回调（见 remove_states）。
+    """
+    return await remove_states(group_id, user_id, [(spec, slot)]) > 0
+
+
+async def remove_states(
+    group_id: int,
+    user_id: int,
+    targets: Sequence[tuple[StateSpec[Any], str]],
+) -> int:
+    """批量移除指定 (状态声明, 槽位) 的状态，返回实际移除的状态数。
+
+    整批在单个事务内删除（相同的状态与槽位自动去重）。被移除的条目若已
+    过期但尚未被定时清理，会在删除后按状态声明补发到期回调（避免直接
+    删除过期行跳过到期效果）。
+    """
+    pairs: list[tuple[str, str]] = []
+    for spec, slot in targets:
+        if spec.scope is not StateScope.MEMBER_MULTI:
+            _check_singleton_slot(spec, slot)
+        else:
+            _check_multi_slot(spec, slot, required=True)
+        pair = (spec.key, slot)
+        if pair not in pairs:
+            pairs.append(pair)
+    if not pairs:
+        return 0
+    moment = time.time()
+    rows = await delete_rows(group_id, user_id, pairs)
+    if not rows:
+        return 0
+    bump_state_version()
+    expired = [row for row in rows if not _row_active(row, moment)]
+    if expired:
+        await _dispatch_rows(expired)
+    return len(rows)
+
+
+async def list_states(
     group_id: int,
     user_id: int,
     *,
-    states: Sequence[ItemState],
-    duration_seconds: float | None = None,
-) -> None:
-    """批量新增道具状态（同键旧状态按顺序覆盖）。
+    spec: StateSpec[Any] | None = None,
+) -> list[ItemState[Any]]:
+    """返回成员身上的全部有效状态（可按状态声明过滤），按 (状态键, 槽位) 升序。
 
-    时长语义与 add_state 一致（整批共用一个过期时刻）；空序列不写库。
+    不做清理，过期条目等待定时清理；数据非法或未注册的条目记 warning 并跳过。
     """
-    if not states:
-        return
-    expires_at = None if duration_seconds is None else time.time() + duration_seconds
-    await upsert_states(group_id, user_id, states, expires_at)
-    bump_state_version()
-
-
-async def get_state(group_id: int, user_id: int, key: str) -> ItemState | None:
-    """查询成员身上指定键的有效状态，未找到或已过期时返回 None。
-
-    已过期的状态不在此处删除：等待定时清理统一分发到期效果
-    （见 purge_expired_states）。
-    """
-    return await fetch_state(group_id, user_id, key)
-
-
-async def remove_state(group_id: int, user_id: int, key: str) -> bool:
-    """移除成员身上指定键的状态，返回是否存在该状态。"""
-    return await remove_states(group_id, user_id, [key]) > 0
-
-
-async def set_state_data(
-    group_id: int, user_id: int, key: str, data: dict[str, Any]
-) -> bool:
-    """覆盖成员身上指定键有效状态的附加数据（过期时刻保持不变）。
-
-    供道具模块在状态有效期内更新附加记录（如刷新冷却时刻）；状态不
-    存在或已过期时不做任何事并返回 False。
-    """
-    updated = await update_state_data(group_id, user_id, key, data)
-    if updated:
-        bump_state_version()
-    return updated
-
-
-async def remove_states(group_id: int, user_id: int, keys: Sequence[str]) -> int:
-    """批量移除指定键的状态，返回实际移除的状态数。"""
-    removed = await delete_states(group_id, user_id, keys)
-    if removed:
-        bump_state_version()
-    return removed
-
-
-async def list_states(group_id: int, user_id: int) -> list[ItemState]:
-    """返回成员身上的全部有效状态（不做清理，过期条目等待定时清理）。"""
+    rows = await load_rows(group_id, user_id, None if spec is None else spec.key)
     now = time.time()
-    states = await load_states(group_id, user_id)
-    return [state for state in states if _state_active(state, now)]
+    states: list[ItemState[Any]] = []
+    for row in rows:
+        if not _row_active(row, now):
+            continue
+        state = _decode_state(spec, row) if spec is not None else _decode_row(row)
+        if state is not None:
+            states.append(state)
+    states.sort(key=lambda state: (state.key, state.slot))
+    return states
 
 
-async def list_state_holders(group_id: int, key: str) -> list[tuple[int, ItemState]]:
-    """返回群内持有指定键有效状态的成员 (QQ 号, 状态)，按 QQ 号升序。
+async def list_holders[M: StateData](
+    group_id: int,
+    spec: StateSpec[M],
+) -> list[tuple[int, ItemState[M]]]:
+    """返回群内持有指定单例状态的有效成员 (QQ 号, 状态)，按 QQ 号升序。
 
     供道具模块在无使用上下文的场景查询状态持有者（如发送消息时按
-    持有者显示名改写文本）；已过期但未清理的状态不计入。
+    持有者显示名改写文本、统计状态人数）；已过期但未清理的状态不计入。
+    多实例状态（MEMBER_MULTI）不支持全群持有者查询（会抛 ValueError）。
     """
-    return await select_state_holders(group_id, key)
+    if spec.scope is StateScope.MEMBER_MULTI:
+        message = f"状态 {spec.key} 为多实例状态，不能按全群持有者查询"
+        raise ValueError(message)
+    rows = await select_holders(group_id, spec.key)
+    holders: list[tuple[int, ItemState[M]]] = []
+    for user_id, row in rows:
+        state = _decode_state(spec, row)
+        if state is not None:
+            holders.append((user_id, state))
+    return holders
 
 
-async def purge_expired_states() -> list[ItemStateExpireContext]:
+async def add_instance[M: StateData](  # noqa: PLR0913
+    group_id: int,
+    user_id: int,
+    spec: StateSpec[M],
+    data: M,
+    *,
+    duration_seconds: float | None = None,
+    slot: str | None = None,
+) -> ItemState[M]:
+    """为多实例状态新增一个实例并返回其状态。
+
+    spec 必须为 MEMBER_MULTI；AUTO 模式且 slot 为 None 时由框架在现存有效
+    实例中取最小可用正整数槽位（若该槽位存在已过期未清理旧行，先删除并
+    补发其到期回调）；显式提供 slot 时按该槽位覆盖写入（KEYED 模式必须
+    提供非空 slot）。duration_seconds 为 None 表示永久。
+    """
+    _check_multi_slot(spec, slot or "", required=False)
+    if slot is not None and not slot:
+        message = f"状态 {spec.key} 的实例槽位不能为空字符串"
+        raise ValueError(message)
+    if slot is None and spec.slot_mode is SlotMode.KEYED:
+        message = f"状态 {spec.key} 为自然键槽位状态，必须指定 slot"
+        raise ValueError(message)
+    moment = time.time()
+    expires_at = None if duration_seconds is None else moment + duration_seconds
+    payload = data.model_dump(mode="json")
+    if slot is not None:
+        chosen = slot
+        displaced_rows = await write_row(
+            group_id, user_id, spec.key, chosen, payload, expires_at, now=moment
+        )
+    else:
+        chosen, displaced_rows = await insert_auto_slot(
+            group_id, user_id, spec.key, payload, expires_at, now=moment
+        )
+    bump_state_version()
+    if displaced_rows:
+        await _dispatch_rows(displaced_rows)
+    return ItemState(spec=spec, slot=chosen, expires_at=expires_at, data=data)
+
+
+def _slot_order_key(spec: StateSpec[Any], slot: str) -> tuple[int, int, str]:
+    """返回槽位排序键：AUTO 模式按正整数升序（非法槽位排后），KEYED 按字符串。"""
+    if spec.slot_mode is SlotMode.AUTO and slot.isascii() and slot.isdigit():
+        return (0, int(slot), "")
+    return (1, 0, slot)
+
+
+async def list_instances[M: StateData](
+    group_id: int,
+    user_id: int,
+    spec: StateSpec[M],
+    *,
+    order: Literal["slot", "expiry"] = "slot",
+) -> list[ItemState[M]]:
+    """返回成员身上指定多实例状态的全部有效实例。
+
+    order="slot"（默认）按槽位排序（AUTO 按整数值升序，KEYED 按字符串）；
+    order="expiry" 按到期时间升序、永久的实例如 expires_at 为 None 排在最前
+    （对应“优先消耗最早到期的一份”）。
+    """
+    if spec.scope is not StateScope.MEMBER_MULTI:
+        message = f"状态 {spec.key} 不是多实例状态，不能使用实例 API"
+        raise ValueError(message)
+    rows = await load_rows(group_id, user_id, spec.key)
+    now = time.time()
+    states: list[ItemState[M]] = []
+    for row in rows:
+        if not _row_active(row, now):
+            continue
+        state = _decode_state(spec, row)
+        if state is not None:
+            states.append(state)
+    if order == "expiry":
+        states.sort(
+            key=lambda state: (
+                0.0 if state.expires_at is None else state.expires_at,
+                _slot_order_key(spec, state.slot),
+            )
+        )
+    else:
+        states.sort(key=lambda state: _slot_order_key(spec, state.slot))
+    return states
+
+
+async def remove_instance(
+    group_id: int,
+    user_id: int,
+    spec: StateSpec[Any],
+    slot: str,
+) -> bool:
+    """移除多实例状态的一个实例，返回是否删除了该实例。"""
+    _check_multi_slot(spec, slot, required=True)
+    return await remove_state(group_id, user_id, spec, slot=slot)
+
+
+async def transfer_state[M: StateData](
+    group_id: int,
+    user_id: int,
+    spec: StateSpec[M],
+    data: M,
+    *,
+    duration_seconds: float | None = None,
+) -> tuple[ItemState[M], list[tuple[int, ItemState[M]]]]:
+    """群内唯一状态（GROUP_UNIQUE）转移：顶替群内旧持有者并写入新持有者。
+
+    单事务内删除同群该状态的全部其它持有者（任意成员）并写入新持有者；
+    返回 (新状态, 被顶替的旧持有者列表（按 QQ 号升序）)。旧持有者列表供
+    调用方向其播报“失去”提示。spec 非 GROUP_UNIQUE 时抛 ValueError。
+    """
+    if spec.scope is not StateScope.GROUP_UNIQUE:
+        message = f"状态 {spec.key} 不是群内唯一状态，不能使用 transfer_state"
+        raise ValueError(message)
+    moment = time.time()
+    expires_at = None if duration_seconds is None else moment + duration_seconds
+    payload = data.model_dump(mode="json")
+    result = await replace_group_unique(
+        group_id, user_id, spec.key, payload, expires_at, now=moment
+    )
+    bump_state_version()
+    if result.displaced_expired:
+        await _dispatch_rows(result.displaced_expired)
+    new_state = _decode_state(spec, result.state)
+    if new_state is None:
+        # 不可达：写入的数据由强类型模型编码，解码必然成功
+        new_state = ItemState(spec=spec, slot="", expires_at=expires_at, data=data)
+    former: list[tuple[int, ItemState[M]]] = []
+    for holder_id, row in result.former_holders:
+        holder_state = _decode_state(spec, row)
+        if holder_state is not None:
+            former.append((holder_id, holder_state))
+    return new_state, former
+
+
+async def purge_expired_states() -> list[StateExpireContext[Any]]:
     """清理全部已过期的状态，返回到期条目列表（无清理时不写库）。
 
-    返回的条目由定时清理按来源道具分发到期回调（见
-    ItemBehavior.expire）；未提供回调或处理失败时
-    状态仍已被删除。
+    返回的条目由调用方经 dispatch_expired_states 按状态声明分发到期回调
+    （见 StateSpec.expire）；未声明回调或处理失败时状态仍已被删除。
     """
-    expired = [
-        ItemStateExpireContext(group_id=group_id, user_id=user_id, state=state)
-        for group_id, user_id, state in await take_expired_states()
-    ]
-    if expired:
-        bump_state_version()
-    return expired
+    rows = await take_expired_rows()
+    if not rows:
+        return []
+    bump_state_version()
+    contexts: list[StateExpireContext[Any]] = []
+    for row in rows:
+        ctx = _expire_context(row)
+        if ctx is not None:
+            contexts.append(ctx)
+    return contexts

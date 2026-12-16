@@ -30,6 +30,8 @@ core/actions.py）、道具使用后钩子（见 core/use.py）。
 而“躲藏”正是她目睹家人被害后留下的禁忌。
 """
 
+from typing import Any
+
 from nonebot import get_bots, logger
 from nonebot.adapters.onebot.v11 import Bot
 
@@ -41,17 +43,20 @@ from src.plugins._shared.services import (
     require_service,
 )
 from src.plugins.item.core import (
+    FACTOR_STATE,
     ItemBehavior,
     ItemDefinition,
     ItemKind,
     ItemState,
     ItemUseContext,
+    LayersData,
     Quality,
+    StateData,
+    StateSpec,
     acquire_curse,
     add_exchange_guard,
     add_exchange_hook,
     add_item_use_hook,
-    add_state,
     add_use_target_guard,
     get_item,
     get_item_count,
@@ -60,19 +65,19 @@ from src.plugins.item.core import (
     list_states,
     list_user_items,
     register_item,
+    register_state,
     remove_state,
+    set_state,
     state_label,
 )
 
-# 道具编号、状态键与状态显示名
+# 道具编号与状态显示名
 _ITEM_ID = "669"
-_STATE_KEY = f"{_ITEM_ID}.clairvoyance"
 _STATE_LABEL = "千里眼"
 
-# “魔女因子”状态键与层数附加数据键（由 613 魔女化定义，见 items/witch.py）
+# 613 魔女化（黑色诅咒，见 items/witch.py）的道具编号：“千里眼”的持续
+# 时长为“魔女因子”层数 × 1 天（层数状态读取共享声明 FACTOR_STATE）
 _FACTOR_ITEM_ID = "613"
-_FACTOR_STATE_KEY = f"{_FACTOR_ITEM_ID}.factor"
-_LAYERS_KEY = "layers"
 
 # 一天的秒数：“千里眼”的持续时长为“魔女因子”层数 × 1 天
 _SECONDS_PER_DAY = 86400.0
@@ -81,26 +86,26 @@ _SECONDS_PER_DAY = 86400.0
 # 保证服务已注册；服务缺失时本道具模块加载失败并被加载器忽略）
 _event_service = require_service(DuelEventService)
 
+_CLAIRVOYANCE_STATE: StateSpec[StateData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.clairvoyance",
+        item_id=_ITEM_ID,
+        label=_STATE_LABEL,
+        data_model=StateData,
+    )
+)
 
-def _layers_of(state: ItemState | None) -> int:
-    """返回状态附加数据中的层数（状态缺失或数据异常时视为 0 层）。"""
-    if state is None:
-        return 0
-    value = state.data.get(_LAYERS_KEY)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        return 0
-    return value
 
-
-def _state_text(state: ItemState) -> str:
-    """返回单个状态的显示文本：显示名，带层数数据时附上层数。"""
+def _state_text(state: ItemState[Any]) -> str:
+    """返回单个状态的显示文本：显示名，层数类状态附上层数。"""
     label = state_label(state)
-    layers = _layers_of(state)
-    return f"“{label}”（{layers}层）" if layers else f"“{label}”"
+    if isinstance(state.data, LayersData):
+        return f"“{label}”（{state.data.layers}层）"
+    return f"“{label}”"
 
 
-def _format_states(states: list[ItemState]) -> str:
-    """把状态列表格式化为顿号分隔的显示文本（按状态键升序、去重）。"""
+def _format_states(states: list[ItemState[Any]]) -> str:
+    """把状态列表格式化为顿号分隔的显示文本（按状态 ID 升序、去重）。"""
     if not states:
         return "无"
     texts = dict.fromkeys(_state_text(state) for state in states)
@@ -120,9 +125,7 @@ async def _intel_text(event: DuelEvent) -> str:
     challenger_id = event.challenger_id
     score = await get_user_score(group_id, challenger_id)
     items = await list_user_items(group_id, challenger_id)
-    states = sorted(
-        await list_states(group_id, challenger_id), key=lambda state: state.key
-    )
+    states = await list_states(group_id, challenger_id)
     return "\n".join(
         (
             f"{event.opponent_name} 的“{_STATE_LABEL}”捕捉到了目光。",
@@ -155,7 +158,7 @@ async def _on_duel_event(event: DuelEvent) -> None:
     """
     if event.kind is not DuelEventKind.CREATED:
         return
-    if await get_state(event.group_id, event.opponent_id, _STATE_KEY) is None:
+    if await get_state(event.group_id, event.opponent_id, _CLAIRVOYANCE_STATE) is None:
         return
     await _send_duel_text(event, await _intel_text(event))
 
@@ -165,8 +168,8 @@ _event_service.subscribe(_on_duel_event)
 
 async def _check(context: ItemUseContext) -> str | None:
     """使用前校验：必须持有“魔女因子”状态；返回错误文案时不消耗。"""
-    factor = await get_state(context.group_id, context.user_id, _FACTOR_STATE_KEY)
-    if _layers_of(factor) < 1:
+    factor = await get_state(context.group_id, context.user_id, FACTOR_STATE)
+    if factor is None or factor.data.layers < 1:
         return f"体内没有活跃的“魔女因子”，无法使用 {context.item.label}。"
     return None
 
@@ -175,7 +178,8 @@ async def _handle_use(context: ItemUseContext) -> None:
     """使用效果：以“魔女因子”层数为天数，获得“千里眼”状态。"""
     group_id = context.group_id
     user_id = context.user_id
-    layers = _layers_of(await get_state(group_id, user_id, _FACTOR_STATE_KEY))
+    factor = await get_state(group_id, user_id, FACTOR_STATE)
+    layers = factor.data.layers if factor is not None else 0
     if layers < 1:
         # 不可达：check 已校验“魔女因子”，校验与消耗同处同步段
         logger.error(
@@ -183,11 +187,12 @@ async def _handle_use(context: ItemUseContext) -> None:
         )
         await context.send(f"体内没有活跃的“魔女因子”，{context.item.label} 没能生效。")
         return
-    existing = await get_state(group_id, user_id, _STATE_KEY)
-    await add_state(
+    existing = await get_state(group_id, user_id, _CLAIRVOYANCE_STATE)
+    await set_state(
         group_id,
         user_id,
-        state=ItemState(key=_STATE_KEY, item_id=_ITEM_ID),
+        _CLAIRVOYANCE_STATE,
+        StateData(),
         duration_seconds=layers * _SECONDS_PER_DAY,
     )
     lines = [
@@ -216,7 +221,6 @@ register_item(
         ),
         condition="拥有“魔女因子”状态",
         note="囚徒编号669泽渡可可，拥有【千里眼】的魔法",
-        labels=((_STATE_KEY, _STATE_LABEL),),
         behavior=ItemBehavior(
             check=_check,
             use=_handle_use,
@@ -224,9 +228,8 @@ register_item(
     )
 )
 
-# 「躲藏」的道具编号、状态键与状态显示名
+# 「躲藏」的道具编号与状态显示名
 _HIDE_ID = "569"
-_HIDE_STATE_KEY = f"{_HIDE_ID}.hide"
 _HIDE_STATE_LABEL = "躲藏"
 
 # “躲藏”状态的持续时长（秒）：1 小时
@@ -235,10 +238,19 @@ _HIDE_DURATION_SECONDS = 3600.0
 # 持有 669 时使用「躲藏」触发的禁忌：获得 613 魔女化
 _CURSE_ITEM_ID = "613"
 
+_HIDE_STATE: StateSpec[StateData] = register_state(
+    StateSpec(
+        key=f"{_HIDE_ID}.hide",
+        item_id=_HIDE_ID,
+        label=_HIDE_STATE_LABEL,
+        data_model=StateData,
+    )
+)
+
 
 async def _has_hide(group_id: int, user_id: int) -> bool:
     """判断成员是否持有有效的“躲藏”状态（已过期等待清理的不计入）。"""
-    return await get_state(group_id, user_id, _HIDE_STATE_KEY) is not None
+    return await get_state(group_id, user_id, _HIDE_STATE) is not None
 
 
 async def _handle_hide_use(context: ItemUseContext) -> None:
@@ -250,10 +262,11 @@ async def _handle_hide_use(context: ItemUseContext) -> None:
     """
     group_id = context.group_id
     user_id = context.user_id
-    await add_state(
+    await set_state(
         group_id,
         user_id,
-        state=ItemState(key=_HIDE_STATE_KEY, item_id=_HIDE_ID),
+        _HIDE_STATE,
+        StateData(),
         duration_seconds=_HIDE_DURATION_SECONDS,
     )
     await context.send(
@@ -298,7 +311,7 @@ async def _break_hide_on_exchange(
     """交换发起通知：发起交换的成员暴露行踪，“躲藏”状态解除。"""
     if not await _has_hide(group_id, initiator_id):
         return
-    await remove_state(group_id, initiator_id, _HIDE_STATE_KEY)
+    await remove_state(group_id, initiator_id, _HIDE_STATE)
     await send_group_text(
         bot,
         group_id,
@@ -319,7 +332,7 @@ async def _break_hide_on_item_use(context: ItemUseContext) -> None:
         return
     if not await _has_hide(context.group_id, context.user_id):
         return
-    await remove_state(context.group_id, context.user_id, _HIDE_STATE_KEY)
+    await remove_state(context.group_id, context.user_id, _HIDE_STATE)
     await context.send(
         f"{context.user_name} 的动作掀开了遮蔽，“{_HIDE_STATE_LABEL}”状态解除。"
     )
@@ -339,7 +352,7 @@ async def _break_hide_on_duel(event: DuelEvent) -> None:
         return
     if not await _has_hide(event.group_id, event.challenger_id):
         return
-    await remove_state(event.group_id, event.challenger_id, _HIDE_STATE_KEY)
+    await remove_state(event.group_id, event.challenger_id, _HIDE_STATE)
     await _send_duel_text(
         event,
         f"{event.challenger_name} 从阴影中现身，“{_HIDE_STATE_LABEL}”状态解除。",
@@ -368,7 +381,6 @@ register_item(
             "自己发起决斗、发起道具交换请求或使用道具时状态消失。"
         ),
         note="不要被发现",
-        labels=((_HIDE_STATE_KEY, _HIDE_STATE_LABEL),),
         behavior=ItemBehavior(
             use=_handle_hide_use,
         ),

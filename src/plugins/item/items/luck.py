@@ -27,21 +27,31 @@ from src.plugins.item.core import (
     ItemBehavior,
     ItemDefinition,
     ItemKind,
-    ItemState,
     ItemUseContext,
     Quality,
-    add_state,
+    StateData,
+    StateSpec,
     get_state,
     register_item,
+    register_state,
+    set_state,
 )
 
-# 道具编号、状态键与道具显示名
+# 道具编号与道具显示名
 _ITEM_ID = "712"
-_STATE_KEY = f"{_ITEM_ID}.luck"
 _ITEM_LABEL = f"{_ITEM_ID} 强运"
 
 # “强运”状态的持续时长（秒）：3 小时
 _DURATION_SECONDS = 3 * 3600.0
+
+_LUCK_STATE: StateSpec[StateData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.luck",
+        item_id=_ITEM_ID,
+        label="强运",
+        data_model=StateData,
+    )
+)
 
 # 持有“强运”时决斗中需要发送的猜拳表情数量
 _GESTURE_COUNT = 3
@@ -56,7 +66,7 @@ _gesture_service = require_service(DuelGestureService)
 
 async def _has_luck(group_id: int, user_id: int) -> bool:
     """判断成员是否持有有效的“强运”状态。"""
-    return await get_state(group_id, user_id, _STATE_KEY) is not None
+    return await get_state(group_id, user_id, _LUCK_STATE) is not None
 
 
 async def _required_gestures(group_id: int, user_id: int, _opponent_id: int) -> int:
@@ -72,10 +82,11 @@ async def _required_gestures(group_id: int, user_id: int, _opponent_id: int) -> 
 
 async def _handle_use(context: ItemUseContext) -> None:
     """使用效果：获得持续 3 小时的“强运”状态并发送提示。"""
-    await add_state(
+    await set_state(
         context.group_id,
         context.user_id,
-        state=ItemState(key=_STATE_KEY, item_id=_ITEM_ID),
+        _LUCK_STATE,
+        StateData(),
         duration_seconds=_DURATION_SECONDS,
     )
     await context.send(

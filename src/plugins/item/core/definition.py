@@ -12,7 +12,7 @@ from enum import Enum, IntEnum, StrEnum
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from src.plugins.item.core.context import ItemStateExpireContext, ItemUseContext
+    from src.plugins.item.core.context import ItemUseContext
 
 
 class Quality(IntEnum):
@@ -78,11 +78,6 @@ class ItemTag(StrEnum):
     （见 items/regain.py）。"""
 
 
-# 状态到期回调的类型：过期状态被清理时由定时清理调用（参数见
-# ItemStateExpireContext）；字符串前向引用以摆脱定义顺序约束
-_StateExpireHandler = Callable[["ItemStateExpireContext"], Awaitable[None]]
-
-
 @dataclass(frozen=True)
 class ItemBehavior:
     """一件道具的行为钩子（与展示数据分离，纯展示道具不需要）。
@@ -109,8 +104,9 @@ class ItemBehavior:
     与道具编号；默认 None 表示全部库存均可参与）。交换与合成在库存数量
     满足要求后按该数量复核，如耐久耗损的副本可在此排除。"""
 
-    expire: _StateExpireHandler | None = None
-    """状态到期回调（由定时清理调用；未提供时过期状态只被静默删除）。"""
+    durable: bool = False
+    """是否为耐久型道具的行为块（由 durable_behavior 置 True）：register_item
+    据此自动注册该道具的耐久状态声明 `<道具编号>.durability`。"""
 
     durability_text: Callable[[int, int, str], Awaitable[str]] | None = None
     """详情消息中耐久条目的动态显示（参数为查看者所在群号、其 QQ 号与
@@ -167,14 +163,10 @@ class ItemDefinition:
     accepts_args: bool = False
     """使用指令是否接受额外参数（可选型等道具为 True）。"""
 
-    labels: tuple[tuple[str, str], ...] = ()
-    """本道具产生的状态的显示名（状态键与显示名对，如
-    ("314.ouroboros", "衔尾蛇")）；供其它道具在文案中显示状态名
-    （见 state_label）。动态状态键（如按层编号的状态）可声明其公共
-    前缀。同一状态键只应由产生该状态的道具声明。"""
-
     behavior: ItemBehavior | None = None
-    """行为钩子（校验、消耗、使用效果、到期回调等）；纯展示道具可省略。"""
+    """行为钩子（校验、消耗、使用效果等）；纯展示道具可省略。
+    状态声明（显示名、数据模型、到期回调等）见 core/state_spec.py 的
+    StateSpec 注册表。"""
 
     def __post_init__(self) -> None:
         """把 tags 归一化为 frozenset，便于运行期查询与比较。"""

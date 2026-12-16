@@ -6,26 +6,26 @@ UTC 的偏移量表示（如 UTC+8、UTC-5、UTC+5:30；省略 UTC 前缀的 +8 
 时使用「華為手錶」（251）看到的是相应时区的时间（见 items/math.py）。
 
 状态到期静默消失；再次使用会覆盖为新的时区并自当刻重新计时 1 周（本道具
-耐久 1/1，每次使用消耗一件）。本模块登记的状态键与附加数据字段是手表读取
-时区的约定，改动时须同步 items/math.py。
+耐久 1/1，每次使用消耗一件）。本模块登记的共享状态声明 TIME_ZONE_STATE
+（数据模型 TimeZoneData）定义在 core/state_defs.py，改动时须同步 items/math.py。
 """
 
 import re
 
 from src.plugins.item.core import (
+    TIME_ZONE_STATE,
     ItemBehavior,
     ItemDefinition,
     ItemKind,
-    ItemState,
     ItemUseContext,
     Quality,
-    add_state,
+    TimeZoneData,
     register_item,
+    set_state,
 )
 
-# 道具编号、状态键、状态显示名与状态持续时长（秒）：1 周
+# 道具编号与状态显示名、状态持续时长（秒）：1 周
 _ITEM_ID = "722"
-_STATE_KEY = f"{_ITEM_ID}.time_zone"
 _STATE_NAME = "晨昏颠倒"
 _DURATION_SECONDS = 7 * 24 * 3600.0
 
@@ -78,15 +78,6 @@ def _parse_offset(token: str) -> int | None:
     return offset
 
 
-def _offset_label(offset: int) -> str:
-    """把分钟偏移格式化为 UTC±H / UTC±H:MM 形式的显示文本。"""
-    sign = "-" if offset < 0 else "+"
-    hours, minutes = divmod(abs(offset), _MINUTES_PER_HOUR)
-    if minutes:
-        return f"UTC{sign}{hours}:{minutes:02d}"
-    return f"UTC{sign}{hours}"
-
-
 async def _can_use(context: ItemUseContext) -> str | None:
     """使用前校验：时区参数至多一个且格式合法；返回错误文案时本次不消耗。"""
     if len(context.args) > 1:
@@ -104,15 +95,13 @@ async def _handle_use(context: ItemUseContext) -> None:
         parsed = _parse_offset(context.args[0])
         if parsed is not None:
             offset = parsed
-    label = _offset_label(offset)
-    await add_state(
+    data = TimeZoneData(offset_minutes=offset)
+    label = data.label
+    await set_state(
         context.group_id,
         context.user_id,
-        state=ItemState(
-            key=_STATE_KEY,
-            item_id=_ITEM_ID,
-            data={"offset_minutes": offset, "label": label},
-        ),
+        TIME_ZONE_STATE,
+        data,
         duration_seconds=_DURATION_SECONDS,
     )
     await context.send(
@@ -136,7 +125,6 @@ register_item(
             f"“{_STATE_NAME}”状态：使用251 華為手錶时看到的是相应时区的时间。"
         ),
         note="熬夜不可取",
-        labels=((_STATE_KEY, _STATE_NAME),),
         accepts_args=True,
         behavior=ItemBehavior(
             check=_can_use,

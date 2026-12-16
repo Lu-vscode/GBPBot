@@ -6,8 +6,7 @@
 该状态。
 
 使用条件：拥有“魔女因子”状态且自己没有“死亡回溯”状态。“魔女因子”的
-状态键与层数格式由 613 魔女化（items/witch.py）定义，层数数据异常时
-按 0 层处理（回溯持续 1 天）。
+层数状态读取共享声明 FACTOR_STATE（613 魔女化，见 items/witch.py）。
 
 快照规则：
 
@@ -23,105 +22,98 @@
   拦下，未被拦下时自动使用（“魔女因子”加 1 层）；回溯记录已损坏
   时不发放。
 
-快照保存在状态的附加数据（ItemState.data）中：
+快照保存在状态的强类型附加数据（DieData）中：
 
-- scores：[[QQ 号, 昵称, 分数], ...]，只含快照时的非零分数成员；
-- items：{QQ 号字符串: {道具编号: 数量}}，只含快照时品质低于
-  金色传说的道具。
+- scores：成员分数记录列表（user_id、name、score），只含快照时的非零
+  分数成员；
+- items：{QQ 号字符串: {道具编号: 数量}}，只含快照时品质低于金色传说的
+  道具。
 """
-
-from typing import Any
 
 from nonebot import logger, on_command
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
 from nonebot.rule import is_type
+from pydantic import field_validator
 
 from src.plugins._shared.onebot import send_group_text, sender_display_name
 from src.plugins.item.core import (
+    FACTOR_STATE,
     ItemBehavior,
     ItemDefinition,
     ItemKind,
-    ItemState,
     ItemUseContext,
     Quality,
+    StateData,
+    StateSpec,
     acquire_curse,
-    add_state,
     add_user_scores,
     get_item,
     get_rank_entries,
     get_state,
     group_lock,
     register_item,
+    register_state,
     remove_state,
     restore_group_inventory,
+    set_state,
     snapshot_group_inventory,
 )
 
-# 道具编号与状态键
+# 道具编号与状态 ID
 _ITEM_ID = "659"
-_STATE_KEY = f"{_ITEM_ID}.die"
 _STATE_LABEL = "死亡回溯"
 
-# “魔女因子”状态（由 613 魔女化定义，见 items/witch.py）：附加数据为
-# {"layers": 层数}；回溯持续时长为层数 // 3 + 1 天
-_FACTOR_STATE_KEY = "613.factor"
+# “魔女因子”的层数换算与回溯成功后发放的黑色诅咒（613 魔女化，见 items/witch.py）
 _FACTOR_LAYERS_PER_DAY = 3
 _SECONDS_PER_DAY = 86400.0
-
-# 回溯成功后发放的黑色诅咒（613 魔女化，见 items/witch.py）
 _WITCH_ID = "613"
-
-# 状态附加数据中的快照键
-_SCORES_KEY = "scores"
-_ITEMS_KEY = "items"
-
-# 分数快照中单条记录的字段数（QQ 号、昵称、分数）
-_SCORE_ENTRY_SIZE = 3
 
 # 快照：分数为 {QQ 号: (昵称, 分数)}，库存为 {QQ 号: {道具编号: 数量}}
 type _ScoreSnapshot = dict[int, tuple[str, int]]
 type _ItemSnapshot = dict[int, dict[str, int]]
 
 
-def _parse_scores(raw: Any) -> _ScoreSnapshot | None:
-    """解析状态附加数据中的分数快照（格式异常时返回 None）。"""
-    if not isinstance(raw, list):
-        return None
-    snapshot: _ScoreSnapshot = {}
-    for entry in raw:
-        if not isinstance(entry, list) or len(entry) != _SCORE_ENTRY_SIZE:
-            return None
-        user_id, name, score = entry
-        if not isinstance(user_id, int) or isinstance(user_id, bool):
-            return None
-        if not isinstance(name, str):
-            return None
-        if not isinstance(score, int) or isinstance(score, bool):
-            return None
-        snapshot[user_id] = (name, score)
-    return snapshot
+class DieScoreLine(StateData):
+    """死亡回溯快照中的一条成员分数记录。"""
+
+    user_id: int
+    name: str
+    score: int
 
 
-def _parse_items(raw: Any) -> _ItemSnapshot | None:
-    """解析状态附加数据中的库存快照（格式异常时返回 None）。"""
-    if not isinstance(raw, dict):
-        return None
-    snapshot: _ItemSnapshot = {}
-    for user_key, items in raw.items():
-        if not isinstance(user_key, str) or not user_key.isdigit():
-            return None
-        if not isinstance(items, dict):
-            return None
-        counts: dict[str, int] = {}
-        for item_id, count in items.items():
-            if not isinstance(item_id, str):
-                return None
-            if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
-                return None
-            counts[item_id] = count
-        if counts:
-            snapshot[int(user_key)] = counts
-    return snapshot
+class DieData(StateData):
+    """“死亡回溯”状态的快照数据。"""
+
+    scores: list[DieScoreLine]
+    items: dict[str, dict[str, int]]
+
+    @field_validator("items")
+    @classmethod
+    def _check_items(
+        cls, value: dict[str, dict[str, int]]
+    ) -> dict[str, dict[str, int]]:
+        """校验库存快照：QQ 号键为数字字符串、每个成员至少一件且数量为正整数。"""
+        for user_key, counts in value.items():
+            if not (isinstance(user_key, str) and user_key.isdigit()):
+                message = "库存快照的 QQ 号键必须为数字字符串"
+                raise ValueError(message)
+            if not counts:
+                message = "库存快照的成员道具表不能为空"
+                raise ValueError(message)
+            if any(count <= 0 for count in counts.values()):
+                message = "库存快照的道具数量必须为正整数"
+                raise ValueError(message)
+        return value
+
+
+_DIE_STATE: StateSpec[DieData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.die",
+        item_id=_ITEM_ID,
+        label=_STATE_LABEL,
+        data_model=DieData,
+    )
+)
 
 
 def _encode_items(inventory: dict[int, dict[str, int]]) -> dict[str, dict[str, int]]:
@@ -199,21 +191,11 @@ def _count_item_differences(
     return difference
 
 
-def _factor_layers(state: ItemState | None) -> int:
-    """返回“魔女因子”状态的层数（状态缺失或层数数据异常时视为 0 层）。"""
-    if state is None:
-        return 0
-    value = state.data.get("layers")
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        return 0
-    return value
-
-
 async def _check(context: ItemUseContext) -> str | None:
     """使用条件：拥有“魔女因子”状态且自己身上没有“死亡回溯”状态。"""
-    if await get_state(context.group_id, context.user_id, _STATE_KEY) is not None:
+    if await get_state(context.group_id, context.user_id, _DIE_STATE) is not None:
         return f"你正处于“{_STATE_LABEL}”之中，无法再次使用 {context.item.label}。"
-    if await get_state(context.group_id, context.user_id, _FACTOR_STATE_KEY) is None:
+    if await get_state(context.group_id, context.user_id, FACTOR_STATE) is None:
         return f"体内没有活跃的“魔女因子”，无法使用 {context.item.label}。"
     return None
 
@@ -223,24 +205,21 @@ async def _handle_use(context: ItemUseContext) -> None:
 
     状态持续时长由使用时的“魔女因子”层数决定：层数 // 3 + 1 天。
     """
-    layers = _factor_layers(
-        await get_state(context.group_id, context.user_id, _FACTOR_STATE_KEY)
-    )
+    factor = await get_state(context.group_id, context.user_id, FACTOR_STATE)
+    layers = factor.data.layers if factor is not None else 0
     days = layers // _FACTOR_LAYERS_PER_DAY + 1
     scores = await get_rank_entries(context.group_id)
     inventory = _filter_snapshot(await snapshot_group_inventory(context.group_id))
-    await add_state(
+    await set_state(
         context.group_id,
         context.user_id,
-        state=ItemState(
-            key=_STATE_KEY,
-            item_id=_ITEM_ID,
-            data={
-                _SCORES_KEY: [
-                    [user_id, name, score] for user_id, name, score in scores
-                ],
-                _ITEMS_KEY: _encode_items(inventory),
-            },
+        _DIE_STATE,
+        DieData(
+            scores=[
+                DieScoreLine(user_id=user_id, name=name, score=score)
+                for user_id, name, score in scores
+            ],
+            items=_encode_items(inventory),
         ),
         duration_seconds=days * _SECONDS_PER_DAY,
     )
@@ -321,7 +300,7 @@ async def handle_item_die(bot: Bot, event: GroupMessageEvent) -> None:
     仅限持有“死亡回溯”状态的成员使用，其它成员使用时静默失败。回溯
     成功后使用者还会按黑色诅咒获得流程得到一件 613 魔女化。
     """
-    if await get_state(event.group_id, event.user_id, _STATE_KEY) is None:
+    if await get_state(event.group_id, event.user_id, _DIE_STATE) is None:
         # 不具有“死亡回溯”状态：静默失败
         return
     name = sender_display_name(event)
@@ -329,28 +308,25 @@ async def handle_item_die(bot: Bot, event: GroupMessageEvent) -> None:
     # 群锁：库存整群替换与分数回溯需要在同一段内完成，避免被同群的
     # 其它道具操作插入（也与 /item.use 等指令互斥）
     async with group_lock(event.group_id):
-        state = await get_state(event.group_id, event.user_id, _STATE_KEY)
+        state = await get_state(event.group_id, event.user_id, _DIE_STATE)
         if state is None:
             # 不可达：并发的回溯指令已先一步消耗掉状态
             return
-        scores = _parse_scores(state.data.get(_SCORES_KEY))
-        items = _parse_items(state.data.get(_ITEMS_KEY))
-        if scores is None or items is None:
-            await remove_state(event.group_id, event.user_id, _STATE_KEY)
-            text = (
-                f"{name} 的“{_STATE_LABEL}”记录已损坏，无法回溯，"
-                f"失去了“{_STATE_LABEL}”状态。"
-            )
-        else:
-            current_items = await snapshot_group_inventory(event.group_id)
-            changed_items = _count_item_differences(current_items, items)
-            await restore_group_inventory(
-                event.group_id, _merge_inventory(current_items, items)
-            )
-            changed_members = await _restore_scores(event.group_id, scores)
-            await remove_state(event.group_id, event.user_id, _STATE_KEY)
-            backtracked = True
-            text = _backtrack_text(name, changed_members, changed_items)
+        scores: _ScoreSnapshot = {
+            line.user_id: (line.name, line.score) for line in state.data.scores
+        }
+        items: _ItemSnapshot = {
+            int(user_key): dict(counts) for user_key, counts in state.data.items.items()
+        }
+        current_items = await snapshot_group_inventory(event.group_id)
+        changed_items = _count_item_differences(current_items, items)
+        await restore_group_inventory(
+            event.group_id, _merge_inventory(current_items, items)
+        )
+        changed_members = await _restore_scores(event.group_id, scores)
+        await remove_state(event.group_id, event.user_id, _DIE_STATE)
+        backtracked = True
+        text = _backtrack_text(name, changed_members, changed_items)
     await send_group_text(bot, event.group_id, text, event.message_id, label="道具消息")
     if backtracked:
         # 锁外发放：613 只涉及状态与消息，不参与本群库存整体替换
@@ -374,7 +350,6 @@ register_item(
         condition="拥有“魔女因子”状态且自己没有“死亡回溯”状态",
         timing="任意",
         note="囚徒编号659二阶堂希罗，拥有【死亡回溯】的魔法",
-        labels=((_STATE_KEY, _STATE_LABEL),),
         behavior=ItemBehavior(
             check=_check,
             use=_handle_use,

@@ -42,6 +42,7 @@ ITEM_PACKAGE = "src.plugins.item"
 ITEMS_PACKAGE = f"{ITEM_PACKAGE}.items"
 # 注册表与统一导入点（原 _framework 模块拆分后的位置）
 ITEM_REGISTRY_MODULE = f"{ITEM_PACKAGE}.core.registry"
+ITEM_STATE_SPEC_MODULE = f"{ITEM_PACKAGE}.core.state_spec"
 ITEM_CORE_MODULE = f"{ITEM_PACKAGE}.core"
 
 # 模块导入失败的统一捕获集合（沿用项目约定：常量元组规避 BLE001）
@@ -120,18 +121,32 @@ def _replay_import(module_name: str) -> str:
 
 
 def _attribute_modules(
-    registry: Any, quality_label: Any, names: list[str]
+    registry: Any, state_spec: Any, quality_label: Any, names: list[str]
 ) -> tuple[dict[str, Any], str]:
     """清空注册表后逐个重导模块，归因「模块 -> 注册道具」。
 
     返回 (归因结果, 保真说明)：归因结果的值为显示名列表，或重导异常描述；
-    保真说明为空表示重建的注册表与真实加载一致。无论归因结果如何，注册表
-    都会恢复为真实加载的内容。
+    保真说明为空表示重建的注册表与真实加载一致。归因重导时同步清空/恢复
+    道具注册表与状态注册表（含共享状态声明），否则重导模块重复注册状态
+    会报错导致误报。无论归因结果如何，两个注册表都会恢复为真实加载的内容。
     """
     original = dict(registry._ITEMS)
+    original_specs = dict(state_spec._STATE_SPECS)
+    # 共享状态声明定义在 core/state_defs.py（不随道具模块重导重新注册），
+    # 清空状态注册表后先补回它们，再归因各道具模块注册的状态与耐久状态
+    state_defs = sys.modules.get(f"{ITEM_PACKAGE}.core.state_defs")
+    shared_specs = [
+        spec
+        for name in ("FACTOR_STATE", "TIME_ZONE_STATE")
+        if state_defs is not None
+        and (spec := getattr(state_defs, name, None)) is not None
+    ]
     attribution: dict[str, Any] = {}
     fidelity_note = ""
     registry._ITEMS.clear()
+    state_spec._STATE_SPECS.clear()
+    for spec in shared_specs:
+        state_spec.register_state(spec)
     try:
         for name in names:
             module_name = f"{ITEMS_PACKAGE}.{name}"
@@ -147,16 +162,20 @@ def _attribute_modules(
                 for item_id, item in sorted(registry._ITEMS.items())
                 if item_id not in before
             ]
-        if set(registry._ITEMS) != set(original):
+        if set(registry._ITEMS) != set(original) or set(state_spec._STATE_SPECS) != set(
+            original_specs
+        ):
             fidelity_note = "归因重导后的注册表与真实加载不一致，请检查模块导入的确定性"
     finally:
         registry._ITEMS.clear()
         registry._ITEMS.update(original)
+        state_spec._STATE_SPECS.clear()
+        state_spec._STATE_SPECS.update(original_specs)
     return attribution, fidelity_note
 
 
 def _check_modules(
-    registry: Any, quality_label: Any, items_dir: Path
+    registry: Any, state_spec: Any, quality_label: Any, items_dir: Path
 ) -> list[ModuleCheck]:
     """逐个检查道具模块的导入与注册情况（含归因）。"""
     checks: list[ModuleCheck] = []
@@ -185,7 +204,7 @@ def _check_modules(
             )
         )
     attribution, fidelity_note = _attribute_modules(
-        registry, quality_label, passed_names
+        registry, state_spec, quality_label, passed_names
     )
     if fidelity_note:
         logger.warning(fidelity_note)
@@ -240,9 +259,10 @@ def _run() -> int:
     if not _load_plugins():
         return 1
     registry = cast("Any", sys.modules[ITEM_REGISTRY_MODULE])
+    state_spec = cast("Any", sys.modules[ITEM_STATE_SPEC_MODULE])
     core = cast("Any", sys.modules[ITEM_CORE_MODULE])
     items_dir = Path(core.__file__).resolve().parent.parent / "items"
-    checks = _check_modules(registry, core.quality_label, items_dir)
+    checks = _check_modules(registry, state_spec, core.quality_label, items_dir)
     return _report(checks, registry, core)
 
 

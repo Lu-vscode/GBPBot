@@ -10,11 +10,10 @@
 触发经框架的道具使用后钩子（add_item_use_hook）实现：道具效果成功
 执行后由本模块判断使用者是否持有状态、当天触发次数是否用尽，因此
 道具模块之间无需互相引用；“复制道具”经框架的标签查询（has_tag）
-识别，不从具体道具模块导入编号集合。状态附加数据保存天数（days）与
-当天的触发记录（day 为本地日期、uses 为当天已触发次数），记录经
-set_state_data 刷新，不改变状态的过期时刻；跨天时按当天尚未触发处理，
-状态到期由定时清理静默删除，不发送提示。旧格式记录只带冷却截止时刻，
-按当天尚未触发处理，并在下次触发时覆盖为新格式。
+识别，不从具体道具模块导入编号集合。状态数据（RegainData）保存天数
+（days）与当天的触发记录（day 为本地日期、uses 为当天已触发次数），
+记录经 update_state（默认保留原过期时刻）原子刷新；跨天时按当天尚未
+触发处理，状态到期由定时清理静默删除，不发送提示。
 """
 
 import math
@@ -22,36 +21,33 @@ import random
 from datetime import UTC, datetime
 
 from nonebot import logger
+from pydantic import Field
 
 from src.plugins.item.core import (
     ItemBehavior,
     ItemDefinition,
     ItemKind,
-    ItemState,
     ItemTag,
     ItemUseContext,
     Quality,
+    StateData,
+    StateSpec,
     acquire_curse,
     add_item,
     add_item_use_hook,
-    add_state,
     draw_item_of_quality,
     draw_random_item,
     get_state,
     has_tag,
     quality_label,
     register_item,
-    set_state_data,
+    register_state,
+    set_state,
+    update_state,
 )
 
-# 道具编号与状态键
+# 道具编号
 _ITEM_ID = "325"
-_STATE_KEY = f"{_ITEM_ID}.regain"
-
-# 状态附加数据中的键：持续天数、当天日期（本地时区）与当天已触发次数
-_DAYS_KEY = "days"
-_DAY_KEY = "day"
-_USES_KEY = "uses"
 
 # 每天可触发的次数
 _DAILY_LIMIT = 7
@@ -63,6 +59,24 @@ _MAX_DAYS = 2**31 - 1
 # 概率公式 1/2-arctan(7ln((n-1)/14))/π 中的常量
 _LOG_FACTOR = 7.0
 _MIDPOINT_DAYS = 14.0
+
+
+class RegainData(StateData):
+    """“复得”状态的数据：持续天数与当天触发记录。"""
+
+    days: int = Field(ge=1, le=_MAX_DAYS)
+    day: str | None = None
+    uses: int = 0
+
+
+_REGAIN_STATE: StateSpec[RegainData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.regain",
+        item_id=_ITEM_ID,
+        label="复得",
+        data_model=RegainData,
+    )
+)
 
 
 def _success_chance(days: int) -> float:
@@ -106,31 +120,16 @@ def _usage(context: ItemUseContext) -> str:
     return f"请提供天数，用法：/item.use {context.item.item_id} <天数>"
 
 
-def _state_days(state: ItemState) -> int | None:
-    """返回状态附加数据中的天数，缺失或无效时返回 None。"""
-    days = state.data.get(_DAYS_KEY)
-    if isinstance(days, bool) or not isinstance(days, int):
-        return None
-    return days if 1 <= days <= _MAX_DAYS else None
-
-
-def _used_today(state: ItemState) -> int:
-    """返回状态记录中当天的触发次数。
-
-    记录日期不是今天（含旧格式只带冷却截止时刻、缺少日期与次数）时
-    按当天尚未触发处理；新记录会在下次触发时写入。
-    """
-    if state.data.get(_DAY_KEY) != _today():
+def _used_today(data: RegainData) -> int:
+    """返回状态记录中当天的触发次数（跨天时按当天尚未触发处理）。"""
+    if data.day != _today():
         return 0
-    uses = state.data.get(_USES_KEY)
-    if isinstance(uses, bool) or not isinstance(uses, int):
-        return 0
-    return min(max(uses, 0), _DAILY_LIMIT)
+    return min(max(data.uses, 0), _DAILY_LIMIT)
 
 
 async def _can_use(context: ItemUseContext) -> str | None:
     """使用前校验：不得处于「复得」状态，且天数参数合法。"""
-    if await get_state(context.group_id, context.user_id, _STATE_KEY) is not None:
+    if await get_state(context.group_id, context.user_id, _REGAIN_STATE) is not None:
         return f"你正处于“复得”状态，无法再次使用 {context.item.label}。"
     if len(context.args) != 1:
         return _usage(context)
@@ -147,10 +146,11 @@ async def _handle_use(context: ItemUseContext) -> None:
     days = _parse_days(context.args[0]) if len(context.args) == 1 else None
     if days is None:  # 不可达：can_use 已校验参数
         return
-    await add_state(
+    await set_state(
         context.group_id,
         context.user_id,
-        state=ItemState(key=_STATE_KEY, item_id=_ITEM_ID, data={_DAYS_KEY: days}),
+        _REGAIN_STATE,
+        RegainData(days=days),
         duration_seconds=days * _SECONDS_PER_DAY,
     )
     await context.send(
@@ -164,11 +164,12 @@ async def _handle_use(context: ItemUseContext) -> None:
 
 async def _trigger(context: ItemUseContext, days: int, used_today: int) -> None:
     """触发一次「复得」效果：记下当天这次使用，再按概率发放道具。"""
-    await set_state_data(
+    day = _today()
+    await update_state(
         context.group_id,
         context.user_id,
-        _STATE_KEY,
-        {_DAYS_KEY: days, _DAY_KEY: _today(), _USES_KEY: used_today + 1},
+        _REGAIN_STATE,
+        lambda data: data.model_copy(update={"day": day, "uses": used_today + 1}),
     )
     if random.random() < _success_chance(days):
         item = draw_random_item()
@@ -213,20 +214,14 @@ async def _on_item_used(context: ItemUseContext) -> None:
         return
     if has_tag(context.item.item_id, ItemTag.COPY):
         return
-    state = await get_state(context.group_id, context.user_id, _STATE_KEY)
+    state = await get_state(context.group_id, context.user_id, _REGAIN_STATE)
     if state is None:
         return
-    days = _state_days(state)
-    if days is None:
-        logger.warning(
-            f"“复得”状态缺少有效的天数记录（群 {context.group_id}，"
-            f"成员 {context.user_id}），本次不触发效果"
-        )
-        return
-    used_today = _used_today(state)
+    data = state.data
+    used_today = _used_today(data)
     if used_today >= _DAILY_LIMIT:
         return
-    await _trigger(context, days, used_today)
+    await _trigger(context, data.days, used_today)
 
 
 register_item(
@@ -245,7 +240,6 @@ register_item(
         condition="没有“复得”状态",
         note="每一份命运的馈赠，早已暗中标好了价格。",
         accepts_args=True,
-        labels=((_STATE_KEY, "复得"),),
         behavior=ItemBehavior(
             check=_can_use,
             use=_handle_use,

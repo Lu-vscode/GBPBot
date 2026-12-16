@@ -1,16 +1,21 @@
 """道具核心（包入口）：道具模块与插件内其它模块的统一导入点。
 
 道具模块（items/ 下）只需从本包导入：注册与查询（register_item、get_item、
-iter_items、has_tag 等）、库存与状态 API、使用流程与钩子、抽取与合成、
-耐久行为块，以及品质与展示分类。各关注点的实现分别在：
+iter_items、has_tag 等）、状态声明与强类型状态 API、库存 API、使用流程与
+钩子、抽取与合成、耐久行为块，以及品质与展示分类。各关注点的实现分别在：
 
 - definition.py：品质（Quality）、展示分类（ItemKind）、功能标签（ItemTag）、
   行为钩子（ItemBehavior）与道具定义（ItemDefinition）；
-- context.py：使用上下文（ItemUseContext）与状态到期上下文；
+- state_spec.py：状态数据基类（StateData）、状态声明（StateSpec）、范围与
+  槽位模式、ItemState 值对象、状态注册表（register_state/get_state_spec/
+  iter_state_specs/state_label）与 state_version；
+- state_defs.py：跨模块共享的数据模型（LayersData/NameOverrideData/
+  TimeZoneData/DurabilityData）与共享状态（FACTOR_STATE/TIME_ZONE_STATE）；
+- context.py：使用上下文（ItemUseContext）与状态到期上下文（StateExpireContext）；
 - use.py：使用流程（run_item_use）、使用后钩子、诅咒拦截器、详情文本与
   黑色诅咒获得流程；
-- registry.py：注册表、定义校验、状态显示名与状态变更序号；
-- inventory.py / states.py：库存与状态 API（组合 storage/ 的读写原语）；
+- registry.py：道具注册表、定义校验与查询；
+- inventory.py / states.py：库存与强类型状态 API（组合 storage/ 的读写原语）；
 - naming.py：状态驱动的群消息显示名改写（称呼类道具登记规则）；
 - scores.py / sign_bonus.py：决斗分数服务的桥接与签到分数加成；
 - draw.py / craft.py / durability.py：随机抽取、合成与耐久型行为；
@@ -32,7 +37,7 @@ from src.plugins.item.core.actions import (
     run_exchange_hooks,
     use_target_error,
 )
-from src.plugins.item.core.context import ItemStateExpireContext, ItemUseContext
+from src.plugins.item.core.context import ItemUseContext, StateExpireContext
 from src.plugins.item.core.craft import (
     FAILED_PREFIX,
     GREAT_FAILED_PREFIX,
@@ -83,8 +88,6 @@ from src.plugins.item.core.registry import (
     iter_items,
     register_item,
     register_items,
-    state_label,
-    state_version,
 )
 from src.plugins.item.core.scores import (
     add_user_score,
@@ -95,16 +98,41 @@ from src.plugins.item.core.scores import (
     get_user_score,
 )
 from src.plugins.item.core.sign_bonus import set_sign_bonus_provider, sign_bonus
+from src.plugins.item.core.state_defs import (
+    FACTOR_STATE,
+    TIME_ZONE_STATE,
+    DurabilityData,
+    LayersData,
+    NameOverrideData,
+    TimeZoneData,
+)
+from src.plugins.item.core.state_spec import (
+    ItemState,
+    SlotMode,
+    StateData,
+    StateScope,
+    StateSpec,
+    get_state_spec,
+    iter_state_specs,
+    register_state,
+    state_label,
+    state_version,
+)
 from src.plugins.item.core.states import (
-    add_state,
-    add_states,
+    KEEP_EXPIRY,
+    add_instance,
+    dispatch_expired_states,
     get_state,
-    list_state_holders,
+    list_holders,
+    list_instances,
     list_states,
     purge_expired_states,
+    remove_instance,
     remove_state,
     remove_states,
-    set_state_data,
+    set_state,
+    transfer_state,
+    update_state,
 )
 from src.plugins.item.core.use import (
     acquire_curse,
@@ -114,36 +142,46 @@ from src.plugins.item.core.use import (
     run_item_use,
 )
 from src.plugins.item.storage import group_lock
-from src.plugins.item.storage.states import ItemState
 
 __all__ = [
+    "FACTOR_STATE",
     "FAILED_PREFIX",
     "GREAT_FAILED_PREFIX",
     "GREAT_SUCCESS_PREFIX",
+    "KEEP_EXPIRY",
     "SUCCESS_PREFIX",
+    "TIME_ZONE_STATE",
+    "DurabilityData",
     "ItemBehavior",
     "ItemDefinition",
     "ItemKind",
     "ItemState",
-    "ItemStateExpireContext",
     "ItemTag",
     "ItemUseContext",
+    "LayersData",
+    "NameOverrideData",
     "Quality",
+    "SlotMode",
+    "StateData",
+    "StateExpireContext",
+    "StateScope",
+    "StateSpec",
+    "TimeZoneData",
     "acquire_curse",
     "add_curse_interceptor",
     "add_exchange_guard",
     "add_exchange_hook",
+    "add_instance",
     "add_item",
     "add_item_use_hook",
     "add_items",
     "add_name_rule",
-    "add_state",
-    "add_states",
     "add_use_target_guard",
     "add_user_score",
     "add_user_scores",
     "craft_error",
     "detail_text",
+    "dispatch_expired_states",
     "draw_craft_results",
     "draw_item_of_quality",
     "draw_random_item",
@@ -157,13 +195,16 @@ __all__ = [
     "get_lowest_score_user",
     "get_rank_entries",
     "get_state",
+    "get_state_spec",
     "get_user_score",
     "group_lock",
     "has_tag",
     "is_item_id",
     "items_with_tag",
     "iter_items",
-    "list_state_holders",
+    "iter_state_specs",
+    "list_holders",
+    "list_instances",
     "list_states",
     "list_user_items",
     "move_damaged_instance",
@@ -172,7 +213,9 @@ __all__ = [
     "quality_label",
     "register_item",
     "register_items",
+    "register_state",
     "remaining_durabilities",
+    "remove_instance",
     "remove_item",
     "remove_items",
     "remove_state",
@@ -183,12 +226,14 @@ __all__ = [
     "set_craft_odds",
     "set_draw_weights",
     "set_sign_bonus_provider",
-    "set_state_data",
+    "set_state",
     "shift_quality",
     "sign_bonus",
     "snapshot_group_inventory",
     "state_label",
     "state_version",
+    "transfer_state",
     "transferable_count",
+    "update_state",
     "use_target_error",
 ]

@@ -16,71 +16,60 @@ from nonebot import on_command
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message
 from nonebot.params import CommandArg
 from nonebot.rule import is_type
+from pydantic import Field
 
 from src.plugins._shared.onebot import send_group_text, sender_display_name
 from src.plugins.item.core import (
     ItemBehavior,
     ItemDefinition,
     ItemKind,
-    ItemState,
     ItemUseContext,
     Quality,
-    add_state,
+    SlotMode,
+    StateData,
+    StateScope,
+    StateSpec,
     add_user_score,
     get_state,
     get_user_score,
-    list_states,
+    list_instances,
     register_item,
-    remove_state,
-    set_state_data,
+    register_state,
+    remove_instance,
+    set_state,
+    update_state,
 )
 
-# 道具编号与状态键的公共前缀（状态键为“<前缀>.<存档点分数>”，一个分数
-# 对应一个状态，因此多个不同的“存档点”可以同时存在；同一分数的份数记录
+# 道具编号与状态 ID（状态键为 "<状态 ID>"，槽位为 "<存档点分数>"，一个分数
+# 对应一个实例，因此多个不同的“存档点”可以同时存在；同一分数的份数记录
 # 在该状态的附加数据中）
 _ITEM_ID = "131"
-_STATE_KEY_PREFIX = f"{_ITEM_ID}.checkpoint"
-
-# 状态附加数据中的存档分数字段与份数字段
-_SCORE_KEY = "score"
-_COUNT_KEY = "count"
 
 # 指令参数错误的提示文案
 _USAGE_LOAD = f"用法：/item.{_ITEM_ID}.load <存档点分数>"
 
 
-def _state_key(score: int) -> str:
-    """返回记录指定分数的“存档点”状态键。"""
-    return f"{_STATE_KEY_PREFIX}.{score}"
+class CheckpointData(StateData):
+    """“存档点”状态的数据：该分数存档点的份数。"""
+
+    count: int = Field(default=1, ge=1)
 
 
-def _state_score(state: ItemState) -> int | None:
-    """返回“存档点”状态记录的分数；不是本道具的状态或数据异常时返回 None。"""
-    if state.item_id != _ITEM_ID or not state.key.startswith(f"{_STATE_KEY_PREFIX}."):
-        return None
-    value = state.data.get(_SCORE_KEY)
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value
+_CHECKPOINT_STATE: StateSpec[CheckpointData] = register_state(
+    StateSpec(
+        key=f"{_ITEM_ID}.checkpoint",
+        item_id=_ITEM_ID,
+        label="存档点",
+        data_model=CheckpointData,
+        scope=StateScope.MEMBER_MULTI,
+        slot_mode=SlotMode.KEYED,
+    )
+)
 
 
-async def _checkpoints(group_id: int, user_id: int) -> list[tuple[int, int]]:
-    """返回成员全部“存档点”的 (分数, 份数)，按分数从高到低排列。"""
-    entries = [
-        (score, _state_count(state))
-        for state in await list_states(group_id, user_id)
-        if (score := _state_score(state)) is not None
-    ]
-    entries.sort(key=lambda entry: -entry[0])
-    return entries
-
-
-def _state_count(state: ItemState) -> int:
-    """返回“存档点”的份数（数据缺失或异常时按 1 份处理）。"""
-    value = state.data.get(_COUNT_KEY)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        return 1
-    return value
+def _slot(score: int) -> str:
+    """返回记录指定分数的“存档点”实例槽位。"""
+    return str(score)
 
 
 def _parse_score(text: str) -> int | None:
@@ -92,46 +81,59 @@ def _parse_score(text: str) -> int | None:
     return score
 
 
+async def _checkpoints(group_id: int, user_id: int) -> list[tuple[int, int]]:
+    """返回成员全部“存档点”的 (分数, 份数)，按分数从高到低排列。"""
+    entries: list[tuple[int, int]] = []
+    for state in await list_instances(group_id, user_id, _CHECKPOINT_STATE):
+        try:
+            score = int(state.slot)
+        except ValueError:
+            # 不可达：槽位由本模块以 str(score) 写入；非法槽位忽略
+            continue
+        entries.append((score, state.data.count))
+    entries.sort(key=lambda entry: -entry[0])
+    return entries
+
+
 async def _handle_use(context: ItemUseContext) -> None:
     """使用效果：把当前决斗分数记为一个永久“存档点”并发送提示。
 
-    该分数已有“存档点”时只把份数 +1：状态键按分数唯一，份数记在附加
-    数据中，状态保持永久有效。
+    该分数已有“存档点”时只把份数 +1：实例槽位按分数唯一，份数记在
+    附加数据中，状态保持永久有效。
     """
     score = await get_user_score(context.group_id, context.user_id)
-    state_key = _state_key(score)
-    existing = await get_state(context.group_id, context.user_id, state_key)
-    count = _state_count(existing) + 1 if existing is not None else 1
+    slot = _slot(score)
+    existing = await get_state(
+        context.group_id, context.user_id, _CHECKPOINT_STATE, slot=slot
+    )
     if existing is None:
-        await add_state(
+        await set_state(
             context.group_id,
             context.user_id,
-            state=ItemState(
-                key=state_key,
-                item_id=_ITEM_ID,
-                data={_SCORE_KEY: score, _COUNT_KEY: count},
-            ),
+            _CHECKPOINT_STATE,
+            CheckpointData(count=1),
+            slot=slot,
         )
-    else:
-        await set_state_data(
-            context.group_id,
-            context.user_id,
-            state_key,
-            {_SCORE_KEY: score, _COUNT_KEY: count},
-        )
-    if existing is not None:
         await context.send(
             f"{context.user_name} 使用了 {context.item.label}，"
-            f"又在决斗分数 {score} 处盖了一个存档点，现在共有 {count} 份。"
+            f"把此刻的决斗分数 {score} 存了下来。\n"
+            "“存档点”永久有效：\n"
+            f"使用“/item.{_ITEM_ID}.checkpoint”查看自己的存档点，\n"
+            f"使用“/item.{_ITEM_ID}.load <存档点分数>”"
+            "把决斗分数恢复到该存档点，并使该存档点的份数-1。"
         )
         return
+    updated = await update_state(
+        context.group_id,
+        context.user_id,
+        _CHECKPOINT_STATE,
+        lambda data: CheckpointData(count=data.count + 1),
+        slot=slot,
+    )
+    count = updated.data.count if updated is not None else existing.data.count + 1
     await context.send(
         f"{context.user_name} 使用了 {context.item.label}，"
-        f"把此刻的决斗分数 {score} 存了下来。\n"
-        "“存档点”永久有效：\n"
-        f"使用“/item.{_ITEM_ID}.checkpoint”查看自己的存档点，\n"
-        f"使用“/item.{_ITEM_ID}.load <存档点分数>”"
-        "把决斗分数恢复到该存档点，并使该存档点的份数-1。"
+        f"又在决斗分数 {score} 处盖了一个存档点，现在共有 {count} 份。"
     )
 
 
@@ -176,8 +178,8 @@ async def handle_item_load(
             bot, event.group_id, _USAGE_LOAD, event.message_id, label="道具消息"
         )
         return
-    state_key = _state_key(score)
-    state = await get_state(event.group_id, event.user_id, state_key)
+    slot = _slot(score)
+    state = await get_state(event.group_id, event.user_id, _CHECKPOINT_STATE, slot=slot)
     if state is None:
         await send_group_text(
             bot,
@@ -189,18 +191,19 @@ async def handle_item_load(
         return
     name = sender_display_name(event)
     before = await get_user_score(event.group_id, event.user_id)
-    remaining = _state_count(state) - 1
+    remaining = state.data.count - 1
     # 同步段：结算分数并把该存档点的份数 -1（归零时该存档点消失）
     await add_user_score(event.group_id, event.user_id, name, score - before)
     if remaining > 0:
-        await set_state_data(
+        await update_state(
             event.group_id,
             event.user_id,
-            state_key,
-            {_SCORE_KEY: score, _COUNT_KEY: remaining},
+            _CHECKPOINT_STATE,
+            lambda _data: CheckpointData(count=remaining),
+            slot=slot,
         )
     else:
-        await remove_state(event.group_id, event.user_id, state_key)
+        await remove_instance(event.group_id, event.user_id, _CHECKPOINT_STATE, slot)
     after = await get_user_score(event.group_id, event.user_id)
     if after == before:
         detail = f"决斗分数没有变化（仍为 {before}）"
@@ -235,7 +238,6 @@ register_item(
             "同一分数的“存档点”可以叠加份数。"
         ),
         note="为什么是一次性的？",
-        labels=((_STATE_KEY_PREFIX, "存档点"),),
         behavior=ItemBehavior(
             use=_handle_use,
         ),
