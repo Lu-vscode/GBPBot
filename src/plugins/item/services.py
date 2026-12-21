@@ -4,7 +4,9 @@
   grant_sign_reward（签到发放，可被道具效果改写）抽取并登记，再调用
   handle_acquisition 完成提示文案与黑色诅咒的展示与自动使用；
 - SignScoreBonusService：签到插件据此汇总道具带来的额外分数（如「+1」
-  状态按层数加成）。
+  状态按层数加成）；
+- ItemDrawInfoService：抽取概率与道具品质查询（签到记录计算道具抽取
+  运气时使用）。
 """
 
 from nonebot import logger
@@ -13,10 +15,12 @@ from nonebot.adapters.onebot.v11 import Bot
 from src.plugins._shared.onebot import send_group_text
 from src.plugins._shared.services import (
     GrantedItem,
+    ItemDrawInfoService,
     ItemService,
     SignScoreBonusService,
     register_service,
 )
+from src.plugins.item.config import DRAW_WEIGHTS
 from src.plugins.item.core import (
     ItemDefinition,
     Quality,
@@ -100,6 +104,24 @@ class _ItemService(ItemService):
         await acquire_curse(bot, group_id, user_id, name, definition)
 
 
+class _ItemDrawInfoService(ItemDrawInfoService):
+    """道具抽取信息查询服务的实现：暴露抽取概率与道具品质。"""
+
+    def draw_weights(self) -> dict[int, float]:
+        """返回各品质的抽取概率（品质等级 -> 概率）。"""
+        return {
+            int(quality): float(probability)
+            for quality, probability in DRAW_WEIGHTS.items()
+        }
+
+    def item_quality(self, item_id: str) -> int | None:
+        """返回道具编号对应的品质等级；未注册时返回 None。"""
+        definition = get_item(item_id)
+        if definition is None:
+            return None
+        return int(definition.quality)
+
+
 class _SignScoreBonusService(SignScoreBonusService):
     """签到分数加成服务的实现：汇总各道具登记的加成提供者。"""
 
@@ -114,3 +136,4 @@ item_service = _ItemService()
 # 将道具发放与签到分数加成注册为跨插件服务供其它插件调用
 register_service(ItemService, item_service)
 register_service(SignScoreBonusService, _SignScoreBonusService())
+register_service(ItemDrawInfoService, _ItemDrawInfoService())

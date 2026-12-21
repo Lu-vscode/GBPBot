@@ -2,8 +2,12 @@
 
 用法：/help
 
-读取同目录下的纯文本用户手册（help_manual.txt），按分隔行拆分为
+读取插件包内的纯文本用户手册（help_manual.txt），按分隔行拆分为
 多个节点，以合并转发的聊天记录形式发送。
+
+本插件为插件包结构（由原单文件 help.py 与同目录的 help_manual.txt 收拢
+而来）：包内只有本入口模块与用户手册文本，手册作为包内资源随插件包
+一起分发。
 """
 
 from pathlib import Path
@@ -24,7 +28,8 @@ __plugin_meta__ = PluginMetadata(
 
 help_cmd = on_command("help")
 
-# 纯文本用户手册：以一行 10 个等号分隔为多个合并转发节点
+# 纯文本用户手册：与入口模块同在插件包目录内，以一行 10 个等号分隔为
+# 多个合并转发节点
 _MANUAL_PATH = Path(__file__).parent / "help_manual.txt"
 _NODE_SEPARATOR = "=========="
 

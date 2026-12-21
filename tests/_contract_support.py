@@ -1,10 +1,11 @@
 """契约测试脚本的共用支持：环境隔离、插件加载、源码扫描与断言记录。
 
-供 tests/item 与 tests/duel 下的契约测试脚本导入，不属于插件运行时代码。
-每个脚本独立运行（各自初始化一次 nonebot，互不共享进程状态）：
+供 tests/item、tests/duel 与 tests/sign 下的契约测试脚本导入，不属于插件
+运行时代码。每个脚本独立运行（各自初始化一次 nonebot，互不共享进程状态）：
 
     .venv/Scripts/python.exe tests/item/test_item_contracts.py
     .venv/Scripts/python.exe tests/duel/test_duel_contracts.py
+    .venv/Scripts/python.exe tests/sign/test_sign_contracts.py
 """
 
 import ast

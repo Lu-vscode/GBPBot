@@ -10,5 +10,5 @@
 - _inventory.py：gbp_item_inventory（对应 src/plugins/item/storage/models.py）
 - _states.py：gbp_item_state（对应 src/plugins/item/storage/models.py，
   主键 (群号, QQ 号, 状态 ID, 槽位)）
-- _signs.py：gbp_sign_record（对应 src/plugins/sign.py，只读）
+- _signs.py：gbp_sign_record（对应 src/plugins/sign/models.py，只读）
 """

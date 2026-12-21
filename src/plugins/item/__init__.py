@@ -9,7 +9,8 @@
 服务（ItemService）：签到等插件调用 grant_random 发放道具（签到经
 grant_sign_reward 发放并可被道具效果改写），随后调用 handle_acquisition
 完成附加提示与黑色诅咒的展示与自动使用；同时提供签到分数
-加成服务（SignScoreBonusService），签到插件据此计算道具带来的额外分数。
+加成服务（SignScoreBonusService）与抽取信息查询服务（ItemDrawInfoService），
+签到插件据此计算道具带来的额外分数与签到记录的道具抽取运气。
 
 本插件为包子包结构（由原单文件 item.py 拆分而来），本模块只负责插件
 元数据、配置注入、服务实例注册与启动日志：
@@ -25,7 +26,7 @@ grant_sign_reward 发放并可被道具效果改写），随后调用 handle_acq
   use.py、get.py）及其用法文案（texts.py）；
 - exchange/：交换请求的内存队列（queue.py）与三条交换指令
   （commands.py）；
-- services.py：ItemService 与 SignScoreBonusService 的实现与注册；
+- services.py：ItemService、SignScoreBonusService 与 ItemDrawInfoService 的实现与注册；
 - messaging.py：指令与交换共用的消息发送、@ 解析与群昵称截断；
 - cleanup.py：过期道具状态与过期交换请求的定时清理；
 - items/：各道具模块，导入时自动注册。

@@ -640,7 +640,11 @@ def _check_services(rec: Recorder, services: Any) -> None:
     ]
     rec.truthy("决斗对外服务全部注册", not missing, "缺失：" + "、".join(missing))
 
-    item_protocols = ("ItemService", "SignScoreBonusService")
+    item_protocols = (
+        "ItemService",
+        "SignScoreBonusService",
+        "ItemDrawInfoService",
+    )
     missing_item = [
         name
         for name in item_protocols

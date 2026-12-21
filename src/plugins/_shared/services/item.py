@@ -1,4 +1,9 @@
-"""道具发放服务（由道具插件提供，签到插件与测试获取指令调用）。"""
+"""道具跨插件服务契约（由道具插件提供）。
+
+- ItemService：道具发放与获得后处理（签到插件与测试获取指令调用）；
+- ItemDrawInfoService：道具抽取概率与品质查询（签到插件计算道具抽取
+  运气时调用）。
+"""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
@@ -78,4 +83,22 @@ class ItemService(Protocol):
             name: 成员在群内的显示名。
             item: 发放方法返回的道具发放结果。
         """
+        ...
+
+
+@runtime_checkable
+class ItemDrawInfoService(Protocol):
+    """道具抽取信息查询服务（由道具插件提供）。"""
+
+    def draw_weights(self) -> dict[int, float]:
+        """返回当前抽取品质的概率：品质等级 -> 概率。
+
+        品质等级与道具插件的 Quality 整数值一致：-1 黑色诅咒、0 灰色
+        垃圾、1 白色普通、2 绿色精良、3 蓝色稀有、4 紫色史诗、5 金色
+        传说。概率为按环境配置解析并归一化后的结果，只读不得修改。
+        """
+        ...
+
+    def item_quality(self, item_id: str) -> int | None:
+        """返回道具编号对应的品质等级；未注册或非法编号返回 None。"""
         ...
