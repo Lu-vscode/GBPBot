@@ -11,10 +11,10 @@ from src.plugins.item.core import (
     acquire_curse,
     add_items,
     craft_error,
-    draw_craft_results,
     get_item,
     is_item_id,
     remove_items,
+    resolve_craft_results,
 )
 from src.plugins.item.messaging import ITEM_ARG_COUNT, send_text, sender_name
 from src.plugins.item.storage import group_lock
@@ -51,8 +51,10 @@ async def handle_item_craft(
         if error is not None:
             await send_text(bot, event.group_id, error, reply_to=event.message_id)
             return
-        drawn = draw_craft_results(definition_a.quality)
-        if drawn is None:
+        outcome = await resolve_craft_results(
+            event.group_id, event.user_id, definition_a.quality
+        )
+        if outcome is None:
             await send_text(
                 bot,
                 event.group_id,
@@ -60,7 +62,7 @@ async def handle_item_craft(
                 reply_to=event.message_id,
             )
             return
-        prefix, results = drawn
+        prefix, results = outcome.prefix, outcome.results
         await remove_items(
             event.group_id,
             event.user_id,
@@ -76,13 +78,13 @@ async def handle_item_craft(
             ],
         )
     result_labels = "、".join(result.label for result in results)
-    await send_text(
-        bot,
-        event.group_id,
+    text = (
         f"{prefix}，消耗了 {definition_a.label}、{definition_b.label}，"
-        f"获得了 {result_labels}。",
-        reply_to=event.message_id,
+        f"获得了 {result_labels}。"
     )
+    if outcome.note:
+        text = f"{text}\n{outcome.note}"
+    await send_text(bot, event.group_id, text, reply_to=event.message_id)
     user_name = sender_name(event)
     for result in results:
         if result.quality is Quality.BLACK_CURSE:

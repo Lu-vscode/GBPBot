@@ -13,8 +13,9 @@
 
 与决斗、道具、图片编辑插件的交互通过跨插件服务实现（见
 _shared/services/）：签到时惰性 get_service 取用分数服务（基础分数与
-道具加成之和）、道具服务（随机道具，黑色诅咒由道具服务在签到文案之后
-完成信息播报与自动使用）与图片编辑 credits 服务。
+道具加成之和）、道具服务（随机道具，签到时经 grant_sign_reward 可被
+道具效果改写；黑色诅咒由道具服务在签到文案之后完成信息播报与自动使用）
+与图片编辑 credits 服务。
 
 本插件同时对外提供补签服务（SignMakeUpService）：供「补签卡」等道具
 为成员补上指定日期的签到。补签写入与签到相同的记录，奖励复用签到
@@ -374,7 +375,7 @@ async def _grant_item(
     if item_service is None:
         return None, False
     try:
-        granted = await item_service.grant_random(group_id, user_id, name)
+        granted = await item_service.grant_sign_reward(group_id, user_id, name)
     except _REWARD_ERRORS as exc:
         logger.error(
             f"群 {group_id} 成员 {user_id}（{name}）的{action}道具发放失败，"

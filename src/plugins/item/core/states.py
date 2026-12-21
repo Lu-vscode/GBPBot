@@ -11,7 +11,7 @@ Pydantic 模型编解码（解码失败的脏数据记录 warning 并按状态�
 """
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from typing import Any, Literal
 
 from nonebot import logger
@@ -29,12 +29,15 @@ from src.plugins.item.core.state_spec import (
 )
 from src.plugins.item.storage.states import (
     RowWrite,
+    StateWrite,
     StoredState,
     delete_rows,
     fetch_row,
     insert_auto_slot,
+    load_group_rows,
     load_rows,
     mutate_row,
+    replace_group_states,
     replace_group_unique,
     select_holders,
     take_expired_rows,
@@ -54,6 +57,21 @@ class _KeepExpiry:
 
 KEEP_EXPIRY = _KeepExpiry()
 """update_state 的 duration_seconds 哨兵：保留状态原有的过期时刻。"""
+
+
+class StateSnapshotRecord(StateData):
+    """群状态快照中的一条状态记录（到期时刻以剩余秒数保存）。
+
+    供需要按群整体记录并回溯状态的道具使用（如「二阶堂希罗」的
+    “死亡回溯”）：到期时间不存绝对时刻，回溯时用当前时间加剩余秒数
+    得到新的到期时间（见 restore_group_states）。
+    """
+
+    state_id: str
+    user_id: int
+    slot: str = ""
+    remaining_seconds: float | None = None
+    data: dict[str, Any]
 
 
 def _row_active(row: StoredState, now: float) -> bool:
@@ -354,6 +372,82 @@ async def list_holders[M: StateData](
         if state is not None:
             holders.append((user_id, state))
     return holders
+
+
+def _snapshot_record(row: StoredState, now: float) -> StateSnapshotRecord | None:
+    """把一条有效状态行转换为快照记录；未注册或数据非法时返回 None。"""
+    spec = get_state_spec(row.state_id)
+    if spec is None:
+        logger.warning(
+            f"发现未注册的道具状态，快照时已忽略（状态 {row.state_id}，"
+            f"槽位 {row.slot!r}，群 {row.group_id}，成员 {row.user_id}）"
+        )
+        return None
+    try:
+        data = spec.data_model.model_validate(row.data).model_dump(mode="json")
+    except ValidationError as exc:
+        summary = exc.errors()[0].get("msg", str(exc)) if exc.errors() else str(exc)
+        logger.warning(
+            f"道具状态数据非法，快照时已忽略（状态 {row.state_id}，"
+            f"槽位 {row.slot!r}，群 {row.group_id}，成员 {row.user_id}）：{summary}"
+        )
+        return None
+    remaining = None if row.expires_at is None else row.expires_at - now
+    return StateSnapshotRecord(
+        state_id=row.state_id,
+        user_id=row.user_id,
+        slot=row.slot,
+        remaining_seconds=remaining,
+        data=data,
+    )
+
+
+async def snapshot_group_states(
+    group_id: int, *, exclude_state_ids: Collection[str] = ()
+) -> list[StateSnapshotRecord]:
+    """返回指定群全部成员的有效状态快照（按成员、状态 ID、槽位升序）。
+
+    到期时刻换算为距离当前时刻的剩余秒数保存（永久状态记为 None）；
+    已过期未清理的条目不计入，未注册或数据非法的条目记 warning 并跳过。
+    exclude_state_ids 中的状态键不参与快照（如「死亡回溯」自身）。
+    """
+    now = time.time()
+    records: list[StateSnapshotRecord] = []
+    for row in await load_group_rows(group_id):
+        if row.state_id in exclude_state_ids or not _row_active(row, now):
+            continue
+        record = _snapshot_record(row, now)
+        if record is not None:
+            records.append(record)
+    return records
+
+
+async def restore_group_states(
+    group_id: int, records: Sequence[StateSnapshotRecord]
+) -> None:
+    """把指定群的全部状态整体恢复为快照（单个事务）。
+
+    群内当前的全部状态行（含「死亡回溯」自身）被删除后按快照写入：
+    到期时刻 = 当前时刻 + 快照记录的剩余秒数（剩余秒数为 None 时恢复为
+    永久状态）。删除与恢复都不分发到期回调，过期状态静默消失。
+    """
+    now = time.time()
+    writes = [
+        StateWrite(
+            user_id=record.user_id,
+            state_id=record.state_id,
+            slot=record.slot,
+            expires_at=(
+                None
+                if record.remaining_seconds is None
+                else now + record.remaining_seconds
+            ),
+            data=dict(record.data),
+        )
+        for record in records
+    ]
+    await replace_group_states(group_id, writes, now=now)
+    bump_state_version()
 
 
 async def add_instance[M: StateData](  # noqa: PLR0913

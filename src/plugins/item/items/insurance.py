@@ -3,9 +3,10 @@
 
 使用 /item.use <保险编号> <道具1编号> <道具2编号> 合成两件与保险同品质的
 道具：合成产物与概率和默认合成（/item.craft）完全相同，两者共用
-core/craft.py 的抽取与材料校验。合成失败（抽到低一级品质）或大失败
-（抽到低两级）时，重新获得消耗的两件材料、失败的产物照常保留；
-合成成功与大成功不返还材料。
+core/craft.py 的抽取与材料校验（含合成结果改写钩子）。合成失败（抽到
+低一级品质）或大失败（抽到低两级）时，重新获得消耗的两件材料、失败的
+产物照常保留；合成成功与大成功不返还材料。被道具效果强制的大失败
+（如「灾难预言-合成」）保险无法抵御：产物照常获得且不返还材料。
 保险道具自身不能作为本组的合成材料（否则耐久消耗与材料移除会对同一
 副本重复结算，见 _can_use）。
 
@@ -26,13 +27,13 @@ from src.plugins.item.core import (
     acquire_curse,
     add_items,
     craft_error,
-    draw_craft_results,
     durable_behavior,
     get_item,
     is_item_id,
     quality_label,
     register_item,
     remove_items,
+    resolve_craft_results,
 )
 
 # 本组道具编号 -> 品质（编号按设计文档顺序由低到高分配：132 灰 ~ 136 紫）
@@ -111,8 +112,10 @@ async def _handle_use(context: ItemUseContext) -> None:
         await context.send("使用失败：合成材料无法识别。")
         return
     first, second = materials
-    drawn = draw_craft_results(context.item.quality)
-    if drawn is None:
+    outcome = await resolve_craft_results(
+        context.group_id, context.user_id, context.item.quality
+    )
+    if outcome is None:
         # 不可达：灰色至紫色的道具池均非空
         logger.error(
             "保险：合成结果抽取失败，合成材料未消耗"
@@ -120,7 +123,7 @@ async def _handle_use(context: ItemUseContext) -> None:
         )
         await context.send("使用失败：目标品质的道具池为空，合成材料未消耗。")
         return
-    prefix, results = drawn
+    prefix, results = outcome.prefix, outcome.results
     # 同步段：消耗材料并登记产物（黑色诅咒不写入库存，走诅咒获得流程）
     await remove_items(
         context.group_id,
@@ -138,7 +141,7 @@ async def _handle_use(context: ItemUseContext) -> None:
     )
     result_labels = "、".join(result.label for result in results)
     material_labels = f"{first.label}、{second.label}"
-    if prefix in (FAILED_PREFIX, GREAT_FAILED_PREFIX):
+    if prefix in (FAILED_PREFIX, GREAT_FAILED_PREFIX) and not outcome.forced:
         # 合成失败或大失败：返还两件材料，失败的产物保留
         await add_items(
             context.group_id, context.user_id, [first.item_id, second.item_id]
@@ -149,10 +152,14 @@ async def _handle_use(context: ItemUseContext) -> None:
             f"{context.item.name}生效：消耗的 {material_labels} 已返还。"
         )
     else:
-        await context.send(
+        # 成功类结果，或被道具效果强制的大失败（保险无法抵御，不返还材料）
+        text = (
             f"{context.user_name} 使用了 {context.item.label}，{prefix}，"
             f"消耗了 {material_labels}，获得了 {result_labels}。"
         )
+        if outcome.note:
+            text = f"{text}\n{outcome.note}"
+        await context.send(text)
     for result in results:
         if result.quality is Quality.BLACK_CURSE:
             await acquire_curse(

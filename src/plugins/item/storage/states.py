@@ -45,6 +45,17 @@ class RowWrite:
 
 
 @dataclass(frozen=True)
+class StateWrite:
+    """整群替换状态（replace_group_states）的一条写入值。"""
+
+    user_id: int
+    state_id: str
+    slot: str
+    expires_at: float | None
+    data: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class UniqueTransfer:
     """replace_group_unique 的结果：新状态、被顶替的旧持有者与被顶掉的过期行。"""
 
@@ -454,6 +465,54 @@ async def delete_rows(
             .all()
         )
         return [_as_stored(row) for row in rows]
+
+
+async def load_group_rows(group_id: int) -> list[StoredState]:
+    """读取指定群全部成员的状态行（含已过期未清理条目）。
+
+    按 (成员 QQ 号, 状态 ID, 槽位) 升序返回；供需要按群整体快照状态的
+    道具使用（如「二阶堂希罗」的“死亡回溯”）。
+    """
+    statement = (
+        select(ItemStateRow)
+        .where(ItemStateRow.group_id == group_id)
+        .order_by(ItemStateRow.user_id, ItemStateRow.state_id, ItemStateRow.slot)
+    )
+    async with get_session() as session:
+        rows = (await session.execute(statement)).scalars().all()
+    return [_as_stored(row) for row in rows]
+
+
+async def replace_group_states(
+    group_id: int,
+    writes: Sequence[StateWrite],
+    *,
+    now: float | None = None,
+) -> None:
+    """用给定状态整体替换指定群的全部状态行（单个事务）。
+
+    先删除该群的全部状态行，再写入 writes 中的条目；替换期间出错时事务
+    整体回滚。被删除行中已过期未清理的条目不在此分发到期回调。
+    """
+    moment = time.time() if now is None else now
+    async with get_session() as session, session.begin():
+        await session.execute(
+            delete(ItemStateRow).where(ItemStateRow.group_id == group_id)
+        )
+        for write in writes:
+            await session.execute(
+                sqlite_insert(ItemStateRow).values(
+                    group_id=group_id,
+                    user_id=write.user_id,
+                    state_id=write.state_id,
+                    slot=write.slot,
+                    expires_at=write.expires_at,
+                    data=dict(write.data),
+                    data_version=1,
+                    created_at=moment,
+                    updated_at=moment,
+                )
+            )
 
 
 async def select_holders(

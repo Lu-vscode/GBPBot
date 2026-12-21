@@ -18,12 +18,13 @@ iter_items、has_tag 等）、状态声明与强类型状态 API、库存 API、
 - inventory.py / states.py：库存与强类型状态 API（组合 storage/ 的读写原语）；
 - naming.py：状态驱动的群消息显示名改写（称呼类道具登记规则）；
 - scores.py / sign_bonus.py：决斗分数服务的桥接与签到分数加成；
-- draw.py / craft.py / durability.py：随机抽取、合成与耐久型行为；
+- draw.py / craft.py / durability.py：随机抽取与签到道具改写钩子、合成与
+  合成结果改写钩子、耐久型行为；
 - actions.py：成员行动与使用对象的拦截钩子（使用对象、交换发起与
   交换发起通知）。
 
 群锁（group_lock）经本包转出：道具子指令需要在同一段互斥区内完成
-多步写操作时使用（如「二阶堂希罗」回溯时的整群库存替换与分数恢复）。
+多步写操作时使用（如「二阶堂希罗」回溯时的整群库存、状态替换与分数恢复）。
 
 本包不做跨插件交互：签到发放道具与诅咒自动处理经 _shared/services/ 的
 ItemService（实现见 item/services.py）。
@@ -43,8 +44,11 @@ from src.plugins.item.core.craft import (
     GREAT_FAILED_PREFIX,
     GREAT_SUCCESS_PREFIX,
     SUCCESS_PREFIX,
+    CraftOutcome,
+    add_craft_override_hook,
     craft_error,
     draw_craft_results,
+    resolve_craft_results,
     set_craft_odds,
     shift_quality,
 )
@@ -57,8 +61,11 @@ from src.plugins.item.core.definition import (
     quality_label,
 )
 from src.plugins.item.core.draw import (
+    SignItemOverride,
+    add_sign_item_hook,
     draw_item_of_quality,
     draw_random_item,
+    resolve_sign_item,
     set_draw_weights,
 )
 from src.plugins.item.core.durability import (
@@ -120,6 +127,7 @@ from src.plugins.item.core.state_spec import (
 )
 from src.plugins.item.core.states import (
     KEEP_EXPIRY,
+    StateSnapshotRecord,
     add_instance,
     dispatch_expired_states,
     get_state,
@@ -130,7 +138,9 @@ from src.plugins.item.core.states import (
     remove_instance,
     remove_state,
     remove_states,
+    restore_group_states,
     set_state,
+    snapshot_group_states,
     transfer_state,
     update_state,
 )
@@ -151,6 +161,7 @@ __all__ = [
     "KEEP_EXPIRY",
     "SUCCESS_PREFIX",
     "TIME_ZONE_STATE",
+    "CraftOutcome",
     "DurabilityData",
     "ItemBehavior",
     "ItemDefinition",
@@ -161,13 +172,16 @@ __all__ = [
     "LayersData",
     "NameOverrideData",
     "Quality",
+    "SignItemOverride",
     "SlotMode",
     "StateData",
     "StateExpireContext",
     "StateScope",
+    "StateSnapshotRecord",
     "StateSpec",
     "TimeZoneData",
     "acquire_curse",
+    "add_craft_override_hook",
     "add_curse_interceptor",
     "add_exchange_guard",
     "add_exchange_hook",
@@ -176,6 +190,7 @@ __all__ = [
     "add_item_use_hook",
     "add_items",
     "add_name_rule",
+    "add_sign_item_hook",
     "add_use_target_guard",
     "add_user_score",
     "add_user_scores",
@@ -220,7 +235,10 @@ __all__ = [
     "remove_items",
     "remove_state",
     "remove_states",
+    "resolve_craft_results",
+    "resolve_sign_item",
     "restore_group_inventory",
+    "restore_group_states",
     "run_exchange_hooks",
     "run_item_use",
     "set_craft_odds",
@@ -230,6 +248,7 @@ __all__ = [
     "shift_quality",
     "sign_bonus",
     "snapshot_group_inventory",
+    "snapshot_group_states",
     "state_label",
     "state_version",
     "transfer_state",

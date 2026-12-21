@@ -6,8 +6,9 @@
 道具与状态按群隔离并保存在数据库。
 
 本插件经跨插件服务注册中心（见 _shared/services/）对外提供道具发放
-服务（ItemService）：签到等插件调用 grant_random 发放道具，随后调用
-handle_acquisition 完成黑色诅咒的展示与自动使用；同时提供签到分数
+服务（ItemService）：签到等插件调用 grant_random 发放道具（签到经
+grant_sign_reward 发放并可被道具效果改写），随后调用 handle_acquisition
+完成附加提示与黑色诅咒的展示与自动使用；同时提供签到分数
 加成服务（SignScoreBonusService），签到插件据此计算道具带来的额外分数。
 
 本插件为包子包结构（由原单文件 item.py 拆分而来），本模块只负责插件
