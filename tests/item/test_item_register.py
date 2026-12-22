@@ -137,7 +137,7 @@ def _attribute_modules(
     state_defs = sys.modules.get(f"{ITEM_PACKAGE}.core.state_defs")
     shared_specs = [
         spec
-        for name in ("FACTOR_STATE", "TIME_ZONE_STATE")
+        for name in ("FACTOR_STATE", "REMAINS_STATE", "TIME_ZONE_STATE")
         if state_defs is not None
         and (spec := getattr(state_defs, name, None)) is not None
     ]

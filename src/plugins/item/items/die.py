@@ -294,11 +294,12 @@ async def handle_item_die(bot: Bot, event: GroupMessageEvent) -> None:
         }
         current_items = await snapshot_group_inventory(event.group_id)
         changed_items = _count_item_differences(current_items, items)
+        # 先整群状态替换，再还原库存与分数：还原库存使成员失去 670 等
+        # 道具时触发的效果（如 670 冰上梅露露的隐藏效果）会在状态还原
+        # 之后生效，不会被随后的整群状态替换抹去
+        await restore_group_states(event.group_id, state.data.states)
         await restore_group_inventory(event.group_id, items)
         changed_members = await _restore_scores(event.group_id, scores)
-        # 整群状态替换为快照：当前持有的“死亡回溯”状态（不在快照中）随之
-        # 消失；快照状态的到期时间按剩余秒数重新计算
-        await restore_group_states(event.group_id, state.data.states)
         backtracked = True
         text = _backtrack_text(
             name, changed_members, changed_items, len(state.data.states)

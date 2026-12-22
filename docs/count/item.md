@@ -16,20 +16,20 @@
 
 ## 总览
 
-- 道具总数：78
+- 道具总数：79
 
 ## 品质统计
 
 | 品质 | 道具数 |
 | --- | ---: |
-| 金色传说 | 7 |
+| 金色传说 | 8 |
 | 紫色史诗 | 9 |
 | 蓝色稀有 | 10 |
 | 绿色精良 | 14 |
 | 白色普通 | 12 |
 | 灰色垃圾 | 18 |
 | 黑色诅咒 | 8 |
-| 合计 | 78 |
+| 合计 | 79 |
 
 注：黑色诅咒品质与诅咒型分类在框架中互为充要条件，黑色诅咒道具均为诅咒型
 （定义中可省略 kind，由品质派生）。
@@ -44,8 +44,8 @@
 | 复合型 | 16 |
 | 耐久型 | 1 |
 | Buff型 | 12 |
-| 永久型 | 5 |
-| 合计 | 78 |
+| 永久型 | 6 |
+| 合计 | 79 |
 
 ## 道具明细
 
@@ -117,6 +117,7 @@
 | 664 | 宝生玛格 | 绿色精良 | 复合型 | [margo.py](../../src/plugins/item/items/margo.py) |
 | 666 | 紫藤亚里沙 | 紫色史诗 | 复合型 | [arisa.py](../../src/plugins/item/items/arisa.py) |
 | 669 | 泽渡可可 | 绿色精良 | Buff型 | [coco.py](../../src/plugins/item/items/coco.py) |
+| 670 | 冰上梅露露 | 金色传说 | 永久型 | [meruru.py](../../src/plugins/item/items/meruru.py) |
 | 677 | 区从天降 | 白色普通 | 消耗型 | [worm.py](../../src/plugins/item/items/worm.py) |
 | 678 | ！？区区？！ | 黑色诅咒 | 诅咒型 | [worm.py](../../src/plugins/item/items/worm.py) |
 | 679 | 狂区之怒 | 灰色垃圾 | 可选型 | [worm.py](../../src/plugins/item/items/worm.py) |

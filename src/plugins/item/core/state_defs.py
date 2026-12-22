@@ -9,7 +9,9 @@
   664.mimic）；
 - `TimeZoneData`：时区状态数据（722.time_zone，`label` 为派生计算属性）；
 - `DurabilityData`：耐久型道具耗损副本状态数据（`<道具编号>.durability`）；
-- `FACTOR_STATE`：613 魔女化的“魔女因子”状态（666/659/669/664 读取）；
+- `FACTOR_STATE`：613 魔女化的“魔女因子”状态（666/659/669/664/670 读取）；
+- `REMAINS_STATE`：613 魔女化的“残骸”状态（670 读取）；
+- `FACTOR_LAYER_LIMIT`：魔女因子层数上限（第 14 层转化为“残骸”，670 读取）；
 - `TIME_ZONE_STATE`：722 晨昏颠倒的时区状态（251 華為手錶读取）。
 """
 
@@ -74,13 +76,26 @@ class DurabilityData(StateData):
         return value
 
 
-# 共享状态：613 魔女化产生的“魔女因子”（层数；读取方 666/659/669/664）
+# 魔女因子层数上限：超过（即第 14 层）时转化为“残骸”
+FACTOR_LAYER_LIMIT = 13
+
+# 共享状态：613 魔女化产生的“魔女因子”（层数；读取方 666/659/669/664/670）
 FACTOR_STATE: StateSpec[LayersData] = register_state(
     StateSpec(
         key="613.factor",
         item_id="613",
         label="魔女因子",
         data_model=LayersData,
+    )
+)
+
+# 共享状态：613 魔女化转化后的“残骸”（读取方 670）
+REMAINS_STATE: StateSpec[StateData] = register_state(
+    StateSpec(
+        key="613.remains",
+        item_id="613",
+        label="残骸",
+        data_model=StateData,
     )
 )
 

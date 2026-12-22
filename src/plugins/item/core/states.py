@@ -288,24 +288,35 @@ async def remove_state(
     spec: StateSpec[Any],
     *,
     slot: str = "",
+    dispatch_expire: bool = True,
 ) -> bool:
     """移除成员身上指定状态（或实例），返回是否删除了该状态。
 
-    条目若已过期但尚未清理，删除后仍会补发其到期回调（见 remove_states）。
+    条目若已过期但尚未清理，默认在删除后补发其到期回调（见
+    remove_states）；dispatch_expire=False 时静默删除，不触发到期回调
+    （供「冰上梅露露」等主动消除状态的效果使用）。
     """
-    return await remove_states(group_id, user_id, [(spec, slot)]) > 0
+    return (
+        await remove_states(
+            group_id, user_id, [(spec, slot)], dispatch_expire=dispatch_expire
+        )
+        > 0
+    )
 
 
 async def remove_states(
     group_id: int,
     user_id: int,
     targets: Sequence[tuple[StateSpec[Any], str]],
+    *,
+    dispatch_expire: bool = True,
 ) -> int:
     """批量移除指定 (状态声明, 槽位) 的状态，返回实际移除的状态数。
 
-    整批在单个事务内删除（相同的状态与槽位自动去重）。被移除的条目若已
-    过期但尚未被定时清理，会在删除后按状态声明补发到期回调（避免直接
-    删除过期行跳过到期效果）。
+    整批在单个事务内删除（相同的状态与槽位自动去重）。默认对被移除
+    的已过期未清理条目按状态声明补发到期回调（避免直接删除过期行
+    跳过到期效果）；dispatch_expire=False 时静默删除，不触发任何
+    到期回调。
     """
     pairs: list[tuple[str, str]] = []
     for spec, slot in targets:
@@ -324,7 +335,7 @@ async def remove_states(
         return 0
     bump_state_version()
     expired = [row for row in rows if not _row_active(row, moment)]
-    if expired:
+    if expired and dispatch_expire:
         await _dispatch_rows(expired)
     return len(rows)
 

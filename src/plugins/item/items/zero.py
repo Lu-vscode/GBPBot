@@ -150,16 +150,17 @@ async def _handle_use(context: ItemUseContext) -> None:
     user_id = context.user_id
     user_name = context.user_name
 
-    # 同步段一：清空使用者的道具与全部有效状态，并快照文案信息
+    # 同步段一：快照待清除的道具与状态；先清空状态再清空道具，让失去
+    # 道具触发的隐藏效果（如 670 冰上梅露露）在清空之后生效而不被抹去
     lost_items = await list_user_items(group_id, user_id)
+    lost_states = await list_states(group_id, user_id)
+    await remove_states(
+        group_id, user_id, [(state.spec, state.slot) for state in lost_states]
+    )
     await remove_items(
         group_id,
         user_id,
         [(definition.item_id, count) for definition, count in lost_items],
-    )
-    lost_states = await list_states(group_id, user_id)
-    await remove_states(
-        group_id, user_id, [(state.spec, state.slot) for state in lost_states]
     )
     own_keys = {spec.key for spec in _OWN_STATES}
     lost_state_labels = [

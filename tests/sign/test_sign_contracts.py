@@ -308,7 +308,7 @@ def _check_luck(rec: Recorder, luck: Any) -> None:
         "单次抽到灰色垃圾的运气评分",
         single_gray is not None
         and single_gray.score == EXPECTED_GRAY_SCORE
-        and single_gray.tier == "普通",
+        and single_gray.tier == "小非",
         f"实际 {single_gray!r}",
     )
     single_white = luck.compute_luck(1, 567, weights)
@@ -326,11 +326,35 @@ def _check_luck(rec: Recorder, luck: Any) -> None:
     )
     rec.equal("零次抽取无运气评分", luck.compute_luck(0, 0, weights), None)
     rec.equal("无有效概率配置无运气评分", luck.compute_luck(1, 0, {0: 0.0}), None)
-    tiers = {luck.luck_tier(score) for score in (0, 0.5, 2, 8, 25, 75, 92, 98, 99.5)}
+    tiers = {
+        luck.luck_tier(score) for score in (0, 0.5, 2, 8, 25, 50, 75, 92, 98, 99.5)
+    }
     rec.equal(
         "九档运气档位齐全且边界对应",
-        (len(tiers), luck.luck_tier(0), luck.luck_tier(25), luck.luck_tier(99.5)),
-        (9, "天谴", "普通", "阳寿"),
+        (
+            len(tiers),
+            luck.luck_tier(0),
+            luck.luck_tier(9.99),
+            luck.luck_tier(10),
+            luck.luck_tier(34.99),
+            luck.luck_tier(35),
+            luck.luck_tier(65),
+            luck.luck_tier(89.99),
+            luck.luck_tier(90),
+            luck.luck_tier(99.5),
+        ),
+        (
+            9,
+            "天谴",
+            "非酋",
+            "小非",
+            "小非",
+            "普通",
+            "小欧",
+            "小欧",
+            "欧皇",
+            "阳寿",
+        ),
     )
     total_units = 220 * 600
     normalized = luck._normalized_weights(weights)

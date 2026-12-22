@@ -15,7 +15,8 @@ iter_items、has_tag 等）、状态声明与强类型状态 API、库存 API、
 - use.py：使用流程（run_item_use）、使用后钩子、诅咒拦截器、详情文本与
   黑色诅咒获得流程；
 - registry.py：道具注册表、定义校验与查询；
-- inventory.py / states.py：库存与强类型状态 API（组合 storage/ 的读写原语）；
+- inventory.py / states.py：库存 API（含道具失去钩子 add_item_loss_hook）与强类型
+  状态 API（组合 storage/ 的读写原语）；
 - naming.py：状态驱动的群消息显示名改写（称呼类道具登记规则）；
 - scores.py / sign_bonus.py：决斗分数服务的桥接与签到分数加成；
 - draw.py / craft.py / durability.py：随机抽取与签到道具改写钩子、合成与
@@ -76,6 +77,7 @@ from src.plugins.item.core.durability import (
 )
 from src.plugins.item.core.inventory import (
     add_item,
+    add_item_loss_hook,
     add_items,
     exchange_items,
     get_item_count,
@@ -106,7 +108,9 @@ from src.plugins.item.core.scores import (
 )
 from src.plugins.item.core.sign_bonus import set_sign_bonus_provider, sign_bonus
 from src.plugins.item.core.state_defs import (
+    FACTOR_LAYER_LIMIT,
     FACTOR_STATE,
+    REMAINS_STATE,
     TIME_ZONE_STATE,
     DurabilityData,
     LayersData,
@@ -154,11 +158,13 @@ from src.plugins.item.core.use import (
 from src.plugins.item.storage import group_lock
 
 __all__ = [
+    "FACTOR_LAYER_LIMIT",
     "FACTOR_STATE",
     "FAILED_PREFIX",
     "GREAT_FAILED_PREFIX",
     "GREAT_SUCCESS_PREFIX",
     "KEEP_EXPIRY",
+    "REMAINS_STATE",
     "SUCCESS_PREFIX",
     "TIME_ZONE_STATE",
     "CraftOutcome",
@@ -187,6 +193,7 @@ __all__ = [
     "add_exchange_hook",
     "add_instance",
     "add_item",
+    "add_item_loss_hook",
     "add_item_use_hook",
     "add_items",
     "add_name_rule",
