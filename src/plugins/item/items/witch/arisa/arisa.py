@@ -27,7 +27,6 @@
 from nonebot import logger
 
 from src.plugins.item.core import (
-    FACTOR_STATE,
     ItemBehavior,
     ItemDefinition,
     ItemKind,
@@ -44,6 +43,11 @@ from src.plugins.item.core import (
     set_state,
     update_state,
 )
+from src.plugins.item.items.witch._common import (
+    FACTOR_CURSE_ID,
+    factor_layers,
+    require_factor,
+)
 
 # 道具编号、品质、状态显示名
 _ITEM_ID = "666"
@@ -52,8 +56,8 @@ _STATE_LABEL = "点火"
 
 # “魔女因子”的来源道具编号：“点火”的层数为使用时魔女因子层数的平方。
 # 613 本身不能被指定为焚毁目标（它就是魔女因子的来源）；层数状态读取共享
-# 声明 FACTOR_STATE（613 魔女化，见 items/witch.py）
-_FACTOR_ITEM_ID = "613"
+# 声明 FACTOR_STATE（613 魔女化，见同组 factor.py）
+_FACTOR_ITEM_ID = FACTOR_CURSE_ID
 
 
 class IgniteData(LayersData):
@@ -86,10 +90,7 @@ async def _check(context: ItemUseContext) -> str | None:
         return f"{target.label} 不是黑色诅咒，{context.item.label} 只能焚毁黑色诅咒。"
     if target.item_id == _FACTOR_ITEM_ID:
         return f"不能焚毁 {target.label}：它就是“魔女因子”的来源。"
-    factor = await get_state(context.group_id, context.user_id, FACTOR_STATE)
-    if factor is None or factor.data.layers < 1:
-        return f"体内没有活跃的“魔女因子”，无法使用 {context.item.label}。"
-    return None
+    return await require_factor(context)
 
 
 async def _handle_use(context: ItemUseContext) -> None:
@@ -98,9 +99,8 @@ async def _handle_use(context: ItemUseContext) -> None:
     if target is None:  # 不可达：check 已校验目标道具存在
         return
     existing = await get_state(context.group_id, context.user_id, _IGNITE_STATE)
-    factor = await get_state(context.group_id, context.user_id, FACTOR_STATE)
-    factor_layers = factor.data.layers if factor is not None else 0
-    layers = factor_layers * factor_layers
+    base_layers = await factor_layers(context.group_id, context.user_id)
+    layers = base_layers * base_layers
     await set_state(
         context.group_id,
         context.user_id,
@@ -109,7 +109,7 @@ async def _handle_use(context: ItemUseContext) -> None:
     )
     lines = [
         f"{context.user_name} 使用了 {context.item.label}，指尖窜起一簇火苗。",
-        f"以 {factor_layers} 层“魔女因子”为燃料，点燃了 {layers} 层“{_STATE_LABEL}”。",
+        f"以 {base_layers} 层“魔女因子”为燃料，点燃了 {layers} 层“{_STATE_LABEL}”。",
         f"此后获得 {target.label} 时，它会先被烧成灰（每烧毁一次消耗 1 层）。",
     ]
     if existing is not None:

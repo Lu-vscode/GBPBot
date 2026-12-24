@@ -1,8 +1,9 @@
 """道具注册表：定义校验、注册与查询。
 
-道具模块在导入期调用 register_item 注册道具；新增道具文件由 items/__init__.py
-自动发现导入，无需修改本模块。发现开发错误时抛出 ValueError，由加载器
-记录 warning 并忽略该道具，不影响其它道具与整个插件包的加载。
+道具模块在导入期调用 register_item 注册道具；新增道具模块（文件或以 __init__.py
+为入口的子包）由 items/__init__.py 自动发现导入，无需修改本模块。发现开发错误时
+抛出 ValueError，由加载器记录 warning 并忽略该道具，不影响其它道具与整个插件包
+的加载。
 
 状态的声明与注册见 core/state_spec.py（StateSpec 注册表）；道具的状态
 显示名（state_label）与状态变更序号（state_version）也由该模块提供。

@@ -20,7 +20,7 @@ iter_items、has_tag 等）、状态声明与强类型状态 API、库存 API、
 - naming.py：状态驱动的群消息显示名改写（称呼类道具登记规则）；
 - scores.py / sign_bonus.py：决斗分数服务的桥接与签到分数加成；
 - draw.py / craft.py / durability.py：随机抽取与签到道具改写钩子、合成与
-  合成结果改写钩子、耐久型行为；
+  合成结果/概率改写钩子、耐久型行为；
 - actions.py：成员行动与使用对象的拦截钩子（使用对象、交换发起与
   交换发起通知）。
 
@@ -46,6 +46,7 @@ from src.plugins.item.core.craft import (
     GREAT_SUCCESS_PREFIX,
     SUCCESS_PREFIX,
     CraftOutcome,
+    add_craft_odds_hook,
     add_craft_override_hook,
     craft_error,
     draw_craft_results,
@@ -187,6 +188,7 @@ __all__ = [
     "StateSpec",
     "TimeZoneData",
     "acquire_curse",
+    "add_craft_odds_hook",
     "add_craft_override_hook",
     "add_curse_interceptor",
     "add_exchange_guard",

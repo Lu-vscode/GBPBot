@@ -7,14 +7,17 @@
 检查过程：
 
 1. 按真实插件链路加载 nonebot-plugin-orm 与 duel、item 插件（item 的加载器会
-   自动发现并导入 items/ 下的全部道具模块，模块在导入期完成注册）；数据
-   目录重定向到系统临时目录，不触碰工作区的 data/ 生产数据。
-2. 逐个检查 items/ 下的道具模块：导入注册成功记 PASS；导入失败时重放
-   导入并给出具体原因（编号留空、编号不是三位数字、编号重复、品质与
-   类型不一致或模块代码异常等）；下划线开头的模块会被加载器跳过，记 SKIP。
-3. 对导入成功的模块清空注册表后按序重导，建立「模块 -> 注册道具」的
-   对应关系并恢复注册表；导入成功但未注册任何道具的模块记 WARN（通常是
-   忘记调用 register_item）。归因重放会让注册日志出现两遍，属正常现象。
+   自动发现并导入 items/ 下的全部道具模块，含以 __init__.py 为入口的道具子包，
+   模块在导入期完成注册）；数据目录重定向到系统临时目录，不触碰工作区的
+   data/ 生产数据。
+2. 逐个检查 items/ 下的道具模块（单文件模块与道具子包）：导入注册成功记
+   PASS；导入失败时重放导入并给出具体原因（编号留空、编号不是三位数字、
+   编号重复、品质与类型不一致或模块代码异常等）；下划线开头的条目会被
+   加载器跳过，记 SKIP。
+3. 对导入成功的模块清空注册表后按序重导（重导子包时连同其已加载的内部
+   子模块一并重导），建立「模块 -> 注册道具」的对应关系并恢复注册表；
+   导入成功但未注册任何道具的模块记 WARN（通常是忘记调用 register_item）。
+   归因重放会让注册日志出现两遍，属正常现象。
 4. 输出全部已注册道具清单与统计结果。
 
 退出码：0 表示全部道具模块注册正常；1 表示存在 FAIL 或 WARN 的模块。
@@ -59,7 +62,7 @@ class ModuleCheck:
     """单个道具模块的检查结果。"""
 
     name: str
-    """模块文件名（不含 .py 后缀）。"""
+    """模块名或子包名（直属模块不含 .py 后缀，子包不含目录路径）。"""
 
     status: str
     """检查状态：PASS / FAIL / WARN / SKIP。"""
@@ -106,7 +109,7 @@ def _load_plugins() -> bool:
 
 
 def _list_module_names(items_dir: Path) -> list[str]:
-    """列出 items 包下的子模块名（与加载器使用同一种发现方式）。"""
+    """列出 items 包下的子模块与子包名（与加载器使用同一种发现方式）。"""
     infos = pkgutil.iter_modules([str(items_dir)])
     return sorted(info.name for info in infos)
 
@@ -118,6 +121,19 @@ def _replay_import(module_name: str) -> str:
     except _MODULE_ERRORS as exc:
         return f"{type(exc).__name__}: {exc}"
     return ""
+
+
+def _purge_module(module_name: str) -> None:
+    """从 sys.modules 移除模块及（子包的）全部内部子模块。
+
+    归因重导前调用：子包的内部子模块若仍留在 sys.modules 中，重导
+    子包入口时它们不会重新执行，子包注册的道具会被误判为空。
+    """
+    prefix = f"{module_name}."
+    for name in [
+        name for name in sys.modules if name == module_name or name.startswith(prefix)
+    ]:
+        sys.modules.pop(name, None)
 
 
 def _attribute_modules(
@@ -150,7 +166,7 @@ def _attribute_modules(
     try:
         for name in names:
             module_name = f"{ITEMS_PACKAGE}.{name}"
-            sys.modules.pop(module_name, None)
+            _purge_module(module_name)
             before = set(registry._ITEMS)
             try:
                 importlib.import_module(module_name)

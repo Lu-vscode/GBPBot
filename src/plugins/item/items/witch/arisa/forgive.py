@@ -36,16 +36,18 @@ from src.plugins.item.core import (
     ItemKind,
     ItemUseContext,
     Quality,
-    acquire_curse,
-    get_item,
     get_item_count,
     register_item,
+)
+from src.plugins.item.items.witch._common import (
+    FACTOR_CURSE_ID,
+    acquire_factor_curse,
 )
 
 # 道具编号、被原谅的目标道具与原谅唤来的诅咒
 _ITEM_ID = "566"
 _ARISA_ITEM_ID = "666"
-_WITCH_CURSE_ID = "613"
+_WITCH_CURSE_ID = FACTOR_CURSE_ID
 
 # 用法与错误提示文案
 _USAGE = f"请 @ 一位正在与你决斗的群成员，用法：/item.use {_ITEM_ID} @决斗对象"
@@ -147,11 +149,6 @@ async def _settle_forgiveness(event: DuelEvent) -> None:
             f"{winner_id} 未持有道具 {_ARISA_ITEM_ID}"
         )
         return
-    definition = get_item(_WITCH_CURSE_ID)
-    if definition is None:
-        # 不可达：613 由 items/witch.py 注册
-        logger.error(f"原谅结算失败：道具 {_WITCH_CURSE_ID} 未注册")
-        return
     bot = get_bots().get(str(event.bot_self_id))
     if not isinstance(bot, Bot):
         logger.warning(
@@ -172,7 +169,9 @@ async def _settle_forgiveness(event: DuelEvent) -> None:
         f"又一次没有被责怪，魔女因子在自责与自我厌恶里躁动起来。",
         label="道具消息",
     )
-    await acquire_curse(bot, event.group_id, winner_id, winner_name, definition)
+    await acquire_factor_curse(
+        bot, event.group_id, winner_id, winner_name, source="原谅"
+    )
 
 
 async def _on_duel_event(event: DuelEvent) -> None:

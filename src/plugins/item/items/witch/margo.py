@@ -26,7 +26,6 @@ from nonebot import logger
 from src.plugins._shared.config import get_bot_list
 from src.plugins._shared.onebot import member_display_name
 from src.plugins.item.core import (
-    FACTOR_STATE,
     ItemDefinition,
     ItemKind,
     ItemUseContext,
@@ -43,6 +42,7 @@ from src.plugins.item.core import (
     remaining_durabilities,
     set_state,
 )
+from src.plugins.item.items.witch._common import factor_layers, require_factor
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -58,7 +58,7 @@ _DURATION_SECONDS = 86400.0
 _DURABILITY_TOTAL = 4
 
 # “魔女因子”层数换算（共享声明 FACTOR_STATE，由 613 魔女化产生，见
-# items/witch.py）：已消耗耐久高于 层数 // 4 时整件副本崩解
+# 同组 factor.py）：已消耗耐久高于 层数 // 4 时整件副本崩解
 _FACTOR_LAYERS_PER_USE = 4
 
 # 用法提示文案（使用对象须以 @ 形式给出）
@@ -81,10 +81,7 @@ async def _can_use(context: ItemUseContext) -> str | None:
         return _USAGE
     if target_id in get_bot_list() or context.bot.self_id == str(target_id):
         return f"不能让机器人成为“{_STATE_NAME}”的对象。"
-    factor = await get_state(context.group_id, context.user_id, FACTOR_STATE)
-    if factor is None or factor.data.layers < 1:
-        return f"体内没有活跃的“魔女因子”，无法使用 {context.item.label}。"
-    return None
+    return await require_factor(context)
 
 
 async def _handle_use(context: ItemUseContext) -> None:
@@ -158,8 +155,7 @@ async def _consume(context: ItemUseContext) -> bool:
         return False
     group_id = context.group_id
     user_id = context.user_id
-    factor = await get_state(group_id, user_id, FACTOR_STATE)
-    layers = factor.data.layers if factor is not None else 0
+    layers = await factor_layers(group_id, user_id)
     remaining = await remaining_durabilities(group_id, user_id, _ITEM_ID)
     used = _DURABILITY_TOTAL - remaining[0] if remaining else _DURABILITY_TOTAL
     if used <= layers // _FACTOR_LAYERS_PER_USE:

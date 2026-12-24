@@ -11,7 +11,10 @@ ITEM_CRAFT_* 配置后经 set_craft_odds 注入，未注入时使用默认概率
 
 道具模块可经 add_craft_override_hook 注册合成结果改写钩子（如「灾难
 预言-合成」强制大失败且保险不返还材料），/item.craft 与保险经
-resolve_craft_results 抽取结果时按注册顺序询问。
+resolve_craft_results 抽取结果时按注册顺序询问；也可经
+add_craft_odds_hook 注册合成概率改写钩子（如「转运」交换成功/失败与
+大成功/大失败的概率），在未被强制大失败时按成员改写本次抽取的合成
+概率。
 """
 
 import random
@@ -54,11 +57,21 @@ class CraftOutcome:
 CraftOverrideHook = Callable[[int, int, Quality], Awaitable[str | None]]
 """合成结果改写钩子：(群号, 成员 QQ 号, 材料品质) -> 触发时返回附加提示文案。"""
 
+CraftOddsHook = Callable[
+    [int, int, tuple[float, float, float, float]],
+    Awaitable[tuple[float, float, float, float] | None],
+]
+"""合成概率改写钩子：(群号, 成员 QQ 号, 当前合成概率) -> 改写后的合成概率
+（返回 None 表示不改写）；合成概率顺序为（低两级、低一级、高一级、高两级）。"""
+
 # 当前生效的合成概率（低两级、低一级、高一级、高两级）
 _craft_odds: list[float] = list(DEFAULT_CRAFT_ODDS)
 
 # 已注册的合成结果改写钩子（按注册顺序）
 _craft_override_hooks: list[CraftOverrideHook] = []
+
+# 已注册的合成概率改写钩子（按注册顺序）
+_craft_odds_hooks: list[CraftOddsHook] = []
 
 # 钩子处理异常（单个钩子出错时不影响正常抽取与其它钩子）
 _CRAFT_HOOK_ERRORS = (Exception,)
@@ -109,16 +122,22 @@ def _great_failure_result(
     return _draw_one(GREAT_FAILED_PREFIX, shift_quality(quality, -2))
 
 
-def draw_craft_results(quality: Quality) -> tuple[str, list[ItemDefinition]] | None:
+def draw_craft_results(
+    quality: Quality, odds: tuple[float, float, float, float] | None = None
+) -> tuple[str, list[ItemDefinition]] | None:
     """抽取合成结果（结果文案前缀与获得的道具列表）；目标品质的道具池
     为空时返回 None。
+
+    odds 为本次抽取使用的合成概率（低两级、低一级、高一级、高两级），
+    None 表示使用当前生效的合成概率（见 set_craft_odds）。
 
     结果前缀按抽取档位为"合成大失败"（低两级）、"合成失败"（低一级）、
     "合成成功"（高一级）与"合成大成功"（高两级）；灰色垃圾"低两级"
     越过黑色诅咒时改为获得两件黑色诅咒，紫色史诗"高两级"超出最高品质
     时改为获得两件金色传说。
     """
-    down2, down, up = _craft_odds[0], _craft_odds[1], _craft_odds[2]
+    current = _craft_odds if odds is None else odds
+    down2, down, up = current[0], current[1], current[2]
     roll = random.random()
     if roll < down2:
         return _great_failure_result(quality)
@@ -144,15 +163,52 @@ def add_craft_override_hook(hook: CraftOverrideHook) -> None:
         _craft_override_hooks.append(hook)
 
 
+def add_craft_odds_hook(hook: CraftOddsHook) -> None:
+    """注册合成概率改写钩子（同一钩子重复注册会被忽略）。
+
+    /item.craft 与保险道具抽取合成结果前（未被合成结果改写钩子强制
+    大失败时）按注册顺序询问钩子：每个钩子拿到当前的合成概率（低两级、
+    低一级、高一级、高两级），返回改写后的概率或 None（不改写）；改写
+    结果继续传给后续钩子，最终用于本次抽取。钩子抛出的异常只记录错误
+    日志并跳过。概率改写与结果改写不在同一层：结果改写钩子先判定，触发
+    时直接按大失败档位抽取，不受概率改写影响。
+    """
+    if hook not in _craft_odds_hooks:
+        _craft_odds_hooks.append(hook)
+
+
+async def _resolve_odds(
+    group_id: int, user_id: int
+) -> tuple[float, float, float, float]:
+    """按注册顺序询问合成概率改写钩子，返回本次合成使用的概率。"""
+    odds = (
+        float(_craft_odds[0]),
+        float(_craft_odds[1]),
+        float(_craft_odds[2]),
+        float(_craft_odds[3]),
+    )
+    for hook in _craft_odds_hooks:
+        try:
+            modified = await hook(group_id, user_id, odds)
+        except _CRAFT_HOOK_ERRORS as exc:
+            logger.error(
+                f"合成概率改写钩子执行出错（群 {group_id}，成员 {user_id}）：{exc}"
+            )
+            continue
+        if modified is not None:
+            odds = modified
+    return odds
+
+
 async def resolve_craft_results(
     group_id: int, user_id: int, quality: Quality
 ) -> CraftOutcome | None:
     """为成员抽取一次合成结果：先询问合成结果改写钩子，再按正常概率抽取。
 
     任一钩子返回非空提示文案时，本次合成强制为大失败（结果按大失败档位
-    抽取、forced 为 True、note 为该提示文案）；否则按当前合成概率正常
-    抽取（forced 为 False、note 为空字符串）。目标品质的道具池为空时
-    返回 None。
+    抽取、forced 为 True、note 为该提示文案）；否则经合成概率改写钩子
+    取得本次合成概率后正常抽取（forced 为 False、note 为空字符串）。
+    目标品质的道具池为空时返回 None。
     """
     for hook in _craft_override_hooks:
         try:
@@ -168,7 +224,8 @@ async def resolve_craft_results(
                 return None
             prefix, results = drawn
             return CraftOutcome(prefix=prefix, results=results, forced=True, note=note)
-    drawn = draw_craft_results(quality)
+    odds = await _resolve_odds(group_id, user_id)
+    drawn = draw_craft_results(quality, odds)
     if drawn is None:
         return None
     prefix, results = drawn

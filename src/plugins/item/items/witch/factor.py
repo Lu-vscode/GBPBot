@@ -46,9 +46,10 @@ from src.plugins.item.core import (
     remove_states,
     set_state,
 )
+from src.plugins.item.items.witch._common import FACTOR_CURSE_ID
 
 # 道具编号
-_WITCH_ID = "613"
+_WITCH_ID = FACTOR_CURSE_ID
 _TREDECIM_ID = "413"
 
 # 阻断决斗发起时发送的提示文案

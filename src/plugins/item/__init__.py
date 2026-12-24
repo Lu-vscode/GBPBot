@@ -29,7 +29,8 @@ grant_sign_reward 发放并可被道具效果改写），随后调用 handle_acq
 - services.py：ItemService、SignScoreBonusService 与 ItemDrawInfoService 的实现与注册；
 - messaging.py：指令与交换共用的消息发送、@ 解析与群昵称截断；
 - cleanup.py：过期道具状态与过期交换请求的定时清理；
-- items/：各道具模块，导入时自动注册。
+- items/：各道具模块（单文件模块或以 __init__.py 为入口的道具子包），
+  导入时自动注册。
 """
 
 from nonebot import logger

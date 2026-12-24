@@ -7,8 +7,9 @@ core/craft.py 的抽取与材料校验（含合成结果改写钩子）。合成
 低一级品质）或大失败（抽到低两级）时，重新获得消耗的两件材料、失败的
 产物照常保留；合成成功与大成功不返还材料。被道具效果强制的大失败
 （如「灾难预言-合成」）保险无法抵御：产物照常获得且不返还材料。
-保险道具自身不能作为本组的合成材料（否则耐久消耗与材料移除会对同一
-副本重复结算，见 _can_use）。
+本组保险可作为合成材料：只有非本次使用、未耗损的全新副本才计入材料
+（已耗损的副本不可交易/合成；没有耗损副本时本次使用会开始耗损一件
+全新副本，材料之外还需多准备一件，见 _self_material_error）。
 
 耐久 3/3：每使用一次对已耗损副本扣 1 点耐久（归零时道具消失），没有
 耗损副本时开始耗损一件全新副本（库存数量不变，耐久记录进入状态）；
@@ -29,9 +30,11 @@ from src.plugins.item.core import (
     craft_error,
     durable_behavior,
     get_item,
+    get_item_count,
     is_item_id,
     quality_label,
     register_item,
+    remaining_durabilities,
     remove_items,
     resolve_craft_results,
 )
@@ -75,6 +78,35 @@ def _materials(args: tuple[str, ...]) -> tuple[ItemDefinition, ItemDefinition] |
     return first, second
 
 
+async def _self_material_error(
+    context: ItemUseContext, first: ItemDefinition, second: ItemDefinition
+) -> str | None:
+    """校验本组保险作为材料时的副本数：本次使用的副本不参与合成。
+
+    有耗损中的副本时消耗落在最早耗损的那一件上，材料只需另有足够
+    全新副本（craft_error 的 transferable_count 校验已覆盖）；没有耗损
+    副本时消耗会把一件全新副本记为耗损中，因此材料之外还需多一件。
+    """
+    needed = sum(
+        1
+        for definition in (first, second)
+        if definition.item_id == context.item.item_id
+    )
+    if needed == 0:
+        return None
+    group_id = context.group_id
+    user_id = context.user_id
+    item_id = context.item.item_id
+    if await remaining_durabilities(group_id, user_id, item_id):
+        return None
+    if await get_item_count(group_id, user_id, item_id) - 1 < needed:
+        return (
+            f"合成需要 {context.item.label}×{needed}"
+            f"（不含本次使用的一件），你的数量不足。"
+        )
+    return None
+
+
 async def _can_use(context: ItemUseContext) -> str | None:
     """使用前校验：两个道具编号、与本保险同品质、数量足够且可交易；
     返回错误文案时本次不消耗。"""
@@ -86,8 +118,6 @@ async def _can_use(context: ItemUseContext) -> str | None:
     if first is None or second is None:
         missing = args[0] if first is None else args[1]
         return f"道具 {missing} 不存在。"
-    if context.item.item_id in (first.item_id, second.item_id):
-        return f"{context.item.label} 不能作为合成材料。"
     if (
         first.quality is not context.item.quality
         or second.quality is not context.item.quality
@@ -97,7 +127,10 @@ async def _can_use(context: ItemUseContext) -> str | None:
             f"{quality_label(context.item.quality)}道具，"
             f"{first.label}、{second.label} 不符合要求。"
         )
-    return await craft_error(context.group_id, context.user_id, first, second)
+    error = await craft_error(context.group_id, context.user_id, first, second)
+    if error:
+        return error
+    return await _self_material_error(context, first, second)
 
 
 async def _handle_use(context: ItemUseContext) -> None:

@@ -2,7 +2,8 @@
 
 检查内容：
 
-1. 结构契约：包入口只做装配、items/ 下道具模块只从 core 包导入、core 与
+1. 结构契约：包入口只做装配、items/ 下道具模块（含子包内部文件）只从 core
+   包导入或导入同一子包、加载器发现并导入了全部道具模块与子包、core 与
    storage 不反向依赖上层子包、旧单文件模块已删除且无残留引用、
    core.__all__ 完整可访问。
 2. 注册表契约：编号格式、清单升序无重复、品质与分类一一对应、注册校验
@@ -21,6 +22,7 @@
 """
 
 import asyncio
+import pkgutil
 import shutil
 import sys
 from pathlib import Path
@@ -81,19 +83,54 @@ def _package() -> Any:
     return cast("Any", sys.modules[ITEM_PACKAGE])
 
 
+def _own_subpackage(path: Path) -> str | None:
+    """返回道具子包内部文件所属子包的模块前缀（直属道具模块返回 None）。"""
+    parts = path.relative_to(ITEM_ROOT / "items").parts
+    if len(parts) <= 1:
+        return None
+    return f"{ITEM_PACKAGE}.items.{parts[0]}"
+
+
 def _check_layout(rec: Recorder) -> None:
-    """检查子包布局与依赖方向（静态扫描源码，不导入模块）。"""
-    allowed = {f"{ITEM_PACKAGE}.core"}
-    outside = [
-        f"{relative(path)} -> {module}"
-        for path in source_files(ITEM_ROOT / "items")
-        for module in sorted(module_imports(path))
-        if module.startswith(f"{ITEM_PACKAGE}.") and module not in allowed
-    ]
+    """检查子包布局与依赖方向（静态扫描源码，不导入模块）。
+
+    items/ 下的直属道具模块与道具子包内部文件只从 core 包导入；子包
+    内部文件额外允许导入同一子包内的实现模块（不得导入其它子包或
+    上层子包）。
+    """
+    core_prefix = f"{ITEM_PACKAGE}.core"
+    outside: list[str] = []
+    for path in source_files(ITEM_ROOT / "items"):
+        own = _own_subpackage(path)
+        for module in sorted(module_imports(path)):
+            if not module.startswith(f"{ITEM_PACKAGE}."):
+                continue
+            if module == core_prefix:
+                continue
+            if own is not None and (module == own or module.startswith(f"{own}.")):
+                continue
+            outside.append(f"{relative(path)} -> {module}")
     rec.truthy(
-        "items/ 下道具模块只从 core 包导入",
+        "items/ 下道具模块（含子包内部文件）只从 core 包或同一子包导入",
         not outside,
         "越界导入：" + "；".join(outside),
+    )
+
+    items_package = sys.modules[f"{ITEM_PACKAGE}.items"]
+    entries = [
+        info
+        for info in pkgutil.iter_modules(list(items_package.__path__))
+        if not info.name.startswith("_")
+    ]
+    missing = [
+        info.name
+        for info in entries
+        if f"{ITEM_PACKAGE}.items.{info.name}" not in sys.modules
+    ]
+    rec.truthy(
+        "加载器发现并导入了全部道具模块与道具子包",
+        bool(entries) and not missing,
+        "未导入：" + "、".join(missing),
     )
 
     upper = tuple(f"{ITEM_PACKAGE}.{name}" for name in UPPER_PACKAGES)
